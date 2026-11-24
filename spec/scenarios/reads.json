@@ -1,0 +1,83 @@
+[
+  {
+    "name": "reads blobs once and serves repeats from the cache",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "graphql": false },
+    "steps": [
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "blob": 1 } },
+      { "op": "read", "path": "/README.md", "chunk": 4, "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "blob": 1 } },
+      { "op": "readAt", "path": "/README.md", "offset": 9, "length": 100, "expect": { "utf8": "hello\n" } },
+      { "op": "readAt", "path": "/README.md", "offset": 15, "length": 10, "expect": { "utf8": "" } },
+      { "op": "readAt", "path": "/README.md", "offset": 1000, "length": 10, "expect": { "utf8": "" } },
+      { "op": "requests", "expect": { "blob": 1, "raw": 0, "graphql": 0 } }
+    ]
+  },
+  {
+    "name": "presents symlinks, binaries, executables, and empty files",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "graphql": false },
+    "steps": [
+      { "op": "read", "path": "/link", "expect": { "utf8": "README.md" } },
+      { "op": "read", "path": "/docs-link", "expect": { "utf8": "docs" } },
+      { "op": "read", "path": "/assets/logo.bin", "expect": { "base64": "iVBORw0KGgoAAP/+AAECAw==" } },
+      { "op": "read", "path": "/bin/run.sh", "expect": { "utf8": "#!/bin/sh\necho run\n" } },
+      { "op": "requests", "expect": { "blob": 4 } },
+      { "op": "read", "path": "/empty.txt", "expect": { "utf8": "" } },
+      { "op": "requests", "expect": { "blob": 4 } }
+    ]
+  },
+  {
+    "name": "anonymous mounts read through raw URLs",
+    "fixture": "basic",
+    "mount": {},
+    "steps": [
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "read", "path": "/ünï cødé.txt", "expect": { "utf8": "unicode\n" } },
+      { "op": "read", "path": "/with space.txt", "expect": { "utf8": "space\n" } },
+      { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
+      { "op": "requests", "expect": { "resolve": 1, "tree": 1, "raw": 4, "blob": 0, "graphql": 0 } }
+    ]
+  },
+  {
+    "name": "anonymous subdirectory reads prefix the raw path",
+    "fixture": "basic",
+    "mount": { "subdir": "src" },
+    "steps": [
+      { "op": "read", "path": "/lib/mod.rs", "expect": { "utf8": "pub fn f() {}\n" } },
+      { "op": "requests", "expect": { "raw": 1 } }
+    ]
+  },
+  {
+    "name": "anonymous mounts without a raw base URL read blobs",
+    "fixture": "basic",
+    "mount": { "rawBaseUrl": null },
+    "steps": [
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "blob": 1, "raw": 0, "graphql": 0 } }
+    ]
+  },
+  {
+    "name": "large files read in growing ranges",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "largeFileBytes": 1000, "rangeChunkBytes": 1024 },
+    "steps": [
+      { "op": "read", "path": "/data/large.txt", "chunk": 512, "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
+      { "op": "requests", "expect": { "blob": 3, "graphql": 0 } },
+      { "op": "readAt", "path": "/data/large.txt", "offset": 4990, "length": 100, "expect": { "utf8": "line 0499\n" } },
+      { "op": "requests", "expect": { "blob": 4 } },
+      { "op": "readAt", "path": "/data/large.txt", "offset": 2000, "length": 20, "expect": { "utf8": "line 0200\nline 0201\n" } },
+      { "op": "requests", "expect": { "blob": 5 } }
+    ]
+  },
+  {
+    "name": "anonymous large files read ranges through raw URLs",
+    "fixture": "basic",
+    "mount": { "largeFileBytes": 1000, "rangeChunkBytes": 4096 },
+    "steps": [
+      { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
+      { "op": "requests", "expect": { "raw": 2, "blob": 0 } }
+    ]
+  }
+]

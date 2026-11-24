@@ -1,0 +1,137 @@
+[
+  {
+    "name": "HEAD resolves the default branch",
+    "fixture": "wide",
+    "mount": { "token": "test-token" },
+    "steps": [
+      { "op": "requests", "expect": { "resolve": 1, "tree": 1 } },
+      { "op": "stat", "path": "/top.txt", "expect": { "fileType": "file", "len": 4 } }
+    ]
+  },
+  {
+    "name": "a full commit SHA needs no resolve request",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "ref": "df0c96712a82f809ea6a70a6af30aa30a1f06bdc" },
+    "steps": [
+      { "op": "requests", "expect": { "resolve": 0, "tree": 1 } },
+      { "op": "stat", "path": "/README.md", "expect": { "fileType": "file", "len": 15 } }
+    ]
+  },
+  {
+    "name": "an abbreviated SHA resolves",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "ref": "df0c967" },
+    "steps": [
+      { "op": "requests", "expect": { "resolve": 1, "tree": 1 } },
+      { "op": "stat", "path": "/README.md", "expect": { "fileType": "file", "len": 15 } }
+    ]
+  },
+  {
+    "name": "a tag pins its commit",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "ref": "v1", "graphql": false },
+    "steps": [
+      {
+        "op": "readdir",
+        "path": "/",
+        "expect": [
+          { "name": "README.md", "fileType": "file", "len": 11 },
+          { "name": "src", "fileType": "directory", "len": 0 }
+        ]
+      },
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "old readme\n" } }
+    ]
+  },
+  {
+    "name": "a qualified tag ref resolves",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "ref": "refs/tags/v1" },
+    "steps": [{ "op": "stat", "path": "/README.md", "expect": { "fileType": "file", "len": 11 } }]
+  },
+  {
+    "name": "a branch name resolves",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "ref": "dev" },
+    "steps": [{ "op": "stat", "path": "/dev-only.txt", "expect": { "fileType": "file", "len": 4 } }]
+  },
+  {
+    "name": "a qualified branch ref with slashes resolves",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "ref": "refs/heads/dev" },
+    "steps": [{ "op": "stat", "path": "/dev-only.txt", "expect": { "fileType": "file", "len": 4 } }]
+  },
+  {
+    "name": "an unknown ref fails the mount with ENOENT",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "ref": "nope" },
+    "open": { "error": "ENOENT" }
+  },
+  {
+    "name": "an unknown repository fails the mount with ENOENT",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "repo": "missing" },
+    "open": { "error": "ENOENT" }
+  },
+  {
+    "name": "a subdirectory mount lists only that subtree",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "subdir": "src", "graphql": false },
+    "steps": [
+      { "op": "requests", "expect": { "resolve": 1, "tree": 1 } },
+      {
+        "op": "readdir",
+        "path": "/",
+        "expect": [
+          { "name": "lib", "fileType": "directory", "len": 0 },
+          { "name": "main.rs", "fileType": "file", "len": 13 }
+        ]
+      },
+      { "op": "read", "path": "/lib/mod.rs", "expect": { "utf8": "pub fn f() {}\n" } },
+      { "op": "stat", "path": "/README.md", "error": "ENOENT" }
+    ]
+  },
+  {
+    "name": "a nested subdirectory mount accepts surrounding slashes",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "subdir": "/src/lib/" },
+    "steps": [
+      { "op": "readdir", "path": "/", "expect": [{ "name": "mod.rs", "fileType": "file", "len": 14 }] }
+    ]
+  },
+  {
+    "name": "a subdirectory that is a file fails with ENOTDIR",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "subdir": "README.md" },
+    "open": { "error": "ENOTDIR" }
+  },
+  {
+    "name": "a missing subdirectory fails with ENOENT",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "subdir": "nope" },
+    "open": { "error": "ENOENT" }
+  },
+  {
+    "name": "a private repository is invisible without a token",
+    "fixture": "basic",
+    "fake": { "private": true },
+    "mount": {},
+    "open": { "error": "ENOENT" }
+  },
+  {
+    "name": "a private repository mounts with a token",
+    "fixture": "basic",
+    "fake": { "private": true, "token": "test-token" },
+    "mount": { "token": "test-token", "graphql": false },
+    "steps": [
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "blob": 1, "raw": 0 } }
+    ]
+  },
+  {
+    "name": "a rejected token fails the mount with EACCES",
+    "fixture": "basic",
+    "fake": { "token": "test-token" },
+    "mount": { "token": "wrong-token" },
+    "open": { "error": "EACCES" }
+  }
+]

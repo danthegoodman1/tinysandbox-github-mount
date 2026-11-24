@@ -1,0 +1,156 @@
+[
+  {
+    "name": "a read miss batches the next files in mount order",
+    "fixture": "wide",
+    "mount": { "token": "test-token", "readaheadFiles": 2 },
+    "steps": [
+      { "op": "read", "path": "/a/f0.txt", "expect": { "utf8": "a0\n" } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 0 } },
+      { "op": "read", "path": "/a/f1.txt", "expect": { "utf8": "a1\n" } },
+      { "op": "read", "path": "/a/f2.txt", "expect": { "utf8": "a2\n" } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 0 } },
+      { "op": "read", "path": "/a/f3.txt", "expect": { "utf8": "a3\n" } },
+      { "op": "requests", "expect": { "graphql": 2 } },
+      { "op": "read", "path": "/b/f0.txt", "expect": { "utf8": "b0\n" } },
+      { "op": "requests", "expect": { "graphql": 2 } },
+      { "op": "read", "path": "/a/deep/x.txt", "expect": { "utf8": "deep\n" } },
+      { "op": "requests", "expect": { "graphql": 3 } },
+      { "op": "read", "path": "/b/f1.txt", "expect": { "utf8": "b1\n" } },
+      { "op": "read", "path": "/b/f2.txt", "expect": { "utf8": "b2\n" } },
+      { "op": "requests", "expect": { "graphql": 3, "blob": 0, "raw": 0 } }
+    ]
+  },
+  {
+    "name": "readahead stops at the byte budget",
+    "fixture": "wide",
+    "mount": { "token": "test-token", "readaheadFiles": 16, "readaheadBytes": 7 },
+    "steps": [
+      { "op": "read", "path": "/c/f0.txt", "expect": { "utf8": "c0\n" } },
+      { "op": "read", "path": "/c/f1.txt", "expect": { "utf8": "c1\n" } },
+      { "op": "requests", "expect": { "graphql": 1 } },
+      { "op": "read", "path": "/c/f2.txt", "expect": { "utf8": "c2\n" } },
+      { "op": "requests", "expect": { "graphql": 2 } }
+    ]
+  },
+  {
+    "name": "binary blobs fall back to REST and leave later batches",
+    "fixture": "basic",
+    "mount": { "token": "test-token" },
+    "steps": [
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 0 } },
+      { "op": "read", "path": "/docs/guide.md", "expect": { "utf8": "guide\n" } },
+      { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 0 } },
+      { "op": "read", "path": "/assets/logo.bin", "expect": { "base64": "iVBORw0KGgoAAP/+AAECAw==" } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 1 } },
+      { "op": "read", "path": "/.gitmodules", "expect": { "len": 82, "gitBlob": "79a697ead4302fd4fdbabda5a265b2737d97f30c" } },
+      { "op": "requests", "expect": { "graphql": 2, "blob": 1 } }
+    ]
+  },
+  {
+    "name": "a requested binary blob falls back to REST",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "readaheadFiles": 0 },
+    "steps": [
+      { "op": "read", "path": "/assets/logo.bin", "expect": { "base64": "iVBORw0KGgoAAP/+AAECAw==" } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 1 } },
+      { "op": "read", "path": "/assets/logo.bin", "expect": { "base64": "iVBORw0KGgoAAP/+AAECAw==" } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 1 } }
+    ]
+  },
+  {
+    "name": "truncated GraphQL text falls back to REST",
+    "fixture": "basic",
+    "fake": { "graphqlTextLimit": 1000 },
+    "mount": { "token": "test-token", "readaheadFiles": 0 },
+    "steps": [
+      { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 1 } }
+    ]
+  },
+  {
+    "name": "a failed GraphQL request falls back to REST",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "graphql", "status": 400, "times": 1 }] },
+    "mount": { "token": "test-token", "readaheadFiles": 0 },
+    "steps": [
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 1 } }
+    ]
+  },
+  {
+    "name": "files above the batch limit read through REST",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "batchMaxFileBytes": 1000 },
+    "steps": [
+      { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
+      { "op": "requests", "expect": { "graphql": 0, "blob": 1 } }
+    ]
+  },
+  {
+    "name": "anonymous mounts never use GraphQL",
+    "fixture": "basic",
+    "mount": { "graphql": true },
+    "steps": [
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "graphql": 0, "raw": 1 } }
+    ]
+  },
+  {
+    "name": "prefetch loads the mount in GraphQL batches",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "graphqlBatchFiles": 5 },
+    "steps": [
+      { "op": "prefetch", "expect": { "files": 12, "bytes": 5192, "failed": 0 } },
+      { "op": "requests", "expect": { "graphql": 3, "blob": 1 } },
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "read", "path": "/assets/logo.bin", "expect": { "base64": "iVBORw0KGgoAAP/+AAECAw==" } },
+      { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
+      { "op": "read", "path": "/ünï cødé.txt", "expect": { "utf8": "unicode\n" } },
+      { "op": "requests", "expect": { "graphql": 3, "blob": 1 } },
+      { "op": "prefetch", "expect": { "files": 0, "bytes": 0, "failed": 0 } },
+      { "op": "requests", "expect": { "graphql": 3, "blob": 1 } }
+    ]
+  },
+  {
+    "name": "prefetch batches respect the byte budget",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "graphqlBatchBytes": 100 },
+    "steps": [
+      { "op": "prefetch", "expect": { "files": 12, "bytes": 5192, "failed": 0 } },
+      { "op": "requests", "expect": { "graphql": 4, "blob": 1 } }
+    ]
+  },
+  {
+    "name": "prefetch honors path and size filters",
+    "fixture": "basic",
+    "mount": { "token": "test-token" },
+    "steps": [
+      { "op": "prefetch", "options": { "path": "/src" }, "expect": { "files": 2, "bytes": 27, "failed": 0 } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 0 } },
+      { "op": "prefetch", "options": { "maxFileBytes": 100 }, "expect": { "files": 9, "bytes": 165, "failed": 0 } },
+      { "op": "requests", "expect": { "graphql": 2, "blob": 1 } },
+      { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
+      { "op": "requests", "expect": { "graphql": 3, "blob": 1 } }
+    ]
+  },
+  {
+    "name": "prefetch without GraphQL issues one request per file",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "graphql": false },
+    "steps": [
+      { "op": "prefetch", "expect": { "files": 12, "bytes": 5192, "failed": 0 } },
+      { "op": "requests", "expect": { "graphql": 0, "blob": 12 } }
+    ]
+  },
+  {
+    "name": "anonymous prefetch reads through raw URLs",
+    "fixture": "basic",
+    "mount": {},
+    "steps": [
+      { "op": "prefetch", "options": { "path": "/src" }, "expect": { "files": 2, "bytes": 27, "failed": 0 } },
+      { "op": "requests", "expect": { "raw": 2, "graphql": 0 } }
+    ]
+  }
+]

@@ -1,0 +1,90 @@
+[
+  {
+    "name": "transient failures and short rate limits retry",
+    "fixture": "basic",
+    "fake": {
+      "faults": [
+        { "kind": "blob", "status": 502, "times": 1 },
+        { "kind": "blob", "status": 429, "times": 1, "headers": { "retry-after": "0" } },
+        { "kind": "blob", "status": 403, "times": 1, "headers": { "retry-after": "0" }, "body": "You have exceeded a secondary rate limit." }
+      ]
+    },
+    "mount": { "token": "test-token", "graphql": false },
+    "steps": [
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "blob": 4 } }
+    ]
+  },
+  {
+    "name": "a long rate-limit wait fails at once and is not cached",
+    "fixture": "basic",
+    "fake": {
+      "faults": [
+        { "kind": "blob", "status": 403, "times": 1, "headers": { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "4102444800" }, "body": "API rate limit exceeded" }
+      ]
+    },
+    "mount": { "token": "test-token", "graphql": false },
+    "steps": [
+      { "op": "read", "path": "/README.md", "error": "EIO" },
+      { "op": "requests", "expect": { "blob": 1 } },
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "blob": 2 } }
+    ]
+  },
+  {
+    "name": "retries stop after maxRetries",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "blob", "status": 502, "times": 4 }] },
+    "mount": { "token": "test-token", "graphql": false, "maxRetries": 3 },
+    "steps": [
+      { "op": "read", "path": "/README.md", "error": "EIO" },
+      { "op": "requests", "expect": { "blob": 4 } },
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "blob": 5 } }
+    ]
+  },
+  {
+    "name": "a body that fails its hash is EIO and not retried",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "blob", "status": 200, "times": 1, "body": "tampered" }] },
+    "mount": { "token": "test-token", "graphql": false },
+    "steps": [
+      { "op": "read", "path": "/README.md", "error": "EIO" },
+      { "op": "requests", "expect": { "blob": 1 } },
+      { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "blob": 2 } }
+    ]
+  },
+  {
+    "name": "an unauthorized read is EACCES",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "blob", "status": 401, "times": 1 }] },
+    "mount": { "token": "test-token", "graphql": false },
+    "steps": [
+      { "op": "read", "path": "/README.md", "error": "EACCES" },
+      { "op": "requests", "expect": { "blob": 1 } }
+    ]
+  },
+  {
+    "name": "mount requests retry transient failures",
+    "fixture": "basic",
+    "fake": {
+      "faults": [
+        { "kind": "resolve", "status": 503, "times": 1 },
+        { "kind": "tree", "status": 502, "times": 1 }
+      ]
+    },
+    "mount": { "token": "test-token" },
+    "steps": [
+      { "op": "requests", "expect": { "resolve": 2, "tree": 2 } },
+      { "op": "stat", "path": "/README.md", "expect": { "fileType": "file", "len": 15 } }
+    ]
+  },
+  {
+    "name": "a mount that exhausts its retries fails with EIO",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "tree", "status": 500, "times": 10 }] },
+    "mount": { "token": "test-token", "maxRetries": 1 },
+    "open": { "error": "EIO" }
+  }
+]

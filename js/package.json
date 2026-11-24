@@ -1,0 +1,45 @@
+{
+  "name": "@tinysandbox/github",
+  "version": "0.1.0",
+  "description": "Read-only GitHub repository mounts for tinysandbox",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist/",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && npm run typecheck && node --test test/*.test.mjs",
+    "test:live": "TINYSANDBOX_GITHUB_LIVE=1 node --test test/live.test.mjs"
+  },
+  "keywords": [
+    "tinysandbox",
+    "github",
+    "vfs",
+    "sandbox",
+    "agent"
+  ],
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/danthegoodman1/tinysandbox-github-mount.git",
+    "directory": "js"
+  },
+  "devDependencies": {
+    "@tinysandbox/js-runtime": "^0.4.0",
+    "@tinysandbox/tinysandbox": "^0.9.0",
+    "typescript": "^7.0.2"
+  }
+}

@@ -1,0 +1,87 @@
+[
+  {
+    "name": "lists and stats the default branch without fetching contents",
+    "fixture": "basic",
+    "mount": { "token": "test-token" },
+    "steps": [
+      { "op": "requests", "expect": { "resolve": 1, "tree": 1, "blob": 0, "raw": 0, "graphql": 0 } },
+      { "op": "stat", "path": "/", "expect": { "fileType": "directory", "len": 0 } },
+      {
+        "op": "readdir",
+        "path": "/",
+        "expect": [
+          { "name": ".gitmodules", "fileType": "file", "len": 82 },
+          { "name": "README.md", "fileType": "file", "len": 15 },
+          { "name": "assets", "fileType": "directory", "len": 0 },
+          { "name": "bin", "fileType": "directory", "len": 0 },
+          { "name": "data", "fileType": "directory", "len": 0 },
+          { "name": "docs", "fileType": "directory", "len": 0 },
+          { "name": "docs-link", "fileType": "file", "len": 4 },
+          { "name": "empty.txt", "fileType": "file", "len": 0 },
+          { "name": "link", "fileType": "file", "len": 9 },
+          { "name": "src", "fileType": "directory", "len": 0 },
+          { "name": "vendor", "fileType": "directory", "len": 0 },
+          { "name": "with space.txt", "fileType": "file", "len": 6 },
+          { "name": "ünï cødé.txt", "fileType": "file", "len": 8 }
+        ]
+      },
+      {
+        "op": "readdir",
+        "path": "/src",
+        "expect": [
+          { "name": "lib", "fileType": "directory", "len": 0 },
+          { "name": "main.rs", "fileType": "file", "len": 13 }
+        ]
+      },
+      { "op": "stat", "path": "/bin/run.sh", "expect": { "fileType": "file", "len": 19 } },
+      { "op": "stat", "path": "/data/large.txt", "expect": { "fileType": "file", "len": 5000 } },
+      { "op": "stat", "path": "/vendor/sub", "expect": { "fileType": "directory", "len": 0 } },
+      { "op": "readdir", "path": "/vendor/sub", "expect": [] },
+      { "op": "stat", "path": "/ünï cødé.txt", "expect": { "fileType": "file", "len": 8 } },
+      { "op": "requests", "expect": { "resolve": 1, "tree": 1, "blob": 0, "raw": 0, "graphql": 0 } }
+    ]
+  },
+  {
+    "name": "normalizes paths and reports lookup errors",
+    "fixture": "basic",
+    "mount": { "token": "test-token" },
+    "steps": [
+      { "op": "stat", "path": "/src/./lib/../main.rs", "expect": { "fileType": "file", "len": 13 } },
+      { "op": "stat", "path": "//src//main.rs", "expect": { "fileType": "file", "len": 13 } },
+      { "op": "stat", "path": "/../README.md", "expect": { "fileType": "file", "len": 15 } },
+      { "op": "stat", "path": "README.md", "error": "EINVAL" },
+      { "op": "stat", "path": "/missing", "error": "ENOENT" },
+      { "op": "stat", "path": "/README.md/inner", "error": "ENOTDIR" },
+      { "op": "readdir", "path": "/README.md", "error": "ENOTDIR" },
+      { "op": "readdir", "path": "/missing", "error": "ENOENT" }
+    ]
+  },
+  {
+    "name": "refuses writes and validates open modes",
+    "fixture": "basic",
+    "mount": { "token": "test-token" },
+    "steps": [
+      { "op": "open", "path": "/README.md", "mode": { "read": true } },
+      { "op": "open", "path": "/README.md", "mode": { "read": true, "create": true } },
+      { "op": "open", "path": "/README.md", "mode": { "read": true, "create": true, "createNew": true }, "error": "EEXIST" },
+      { "op": "open", "path": "/README.md", "mode": { "write": true }, "error": "EACCES" },
+      { "op": "open", "path": "/README.md", "mode": { "read": true, "write": true }, "error": "EACCES" },
+      { "op": "open", "path": "/README.md", "mode": { "write": true, "append": true }, "error": "EACCES" },
+      { "op": "open", "path": "/README.md", "mode": { "write": true, "truncate": true }, "error": "EACCES" },
+      { "op": "open", "path": "/README.md", "mode": {}, "error": "EINVAL" },
+      { "op": "open", "path": "/README.md", "mode": { "read": true, "truncate": true }, "error": "EINVAL" },
+      { "op": "open", "path": "/README.md", "mode": { "read": true, "append": true }, "error": "EINVAL" },
+      { "op": "open", "path": "/src", "mode": { "read": true }, "error": "EISDIR" },
+      { "op": "open", "path": "/src", "mode": { "write": true }, "error": "EISDIR" },
+      { "op": "open", "path": "/vendor/sub", "mode": { "read": true }, "error": "EISDIR" },
+      { "op": "open", "path": "/missing", "mode": { "read": true }, "error": "ENOENT" },
+      { "op": "open", "path": "/missing", "mode": { "write": true, "create": true }, "error": "EACCES" },
+      { "op": "open", "path": "/README.md/inner", "mode": { "read": true }, "error": "ENOTDIR" },
+      { "op": "mkdir", "path": "/new", "error": "EACCES" },
+      { "op": "rmdir", "path": "/docs", "error": "EACCES" },
+      { "op": "unlink", "path": "/README.md", "error": "EACCES" },
+      { "op": "rename", "from": "/README.md", "to": "/README2.md", "error": "EACCES" },
+      { "op": "requests", "expect": { "blob": 0, "raw": 0, "graphql": 0 } }
+    ]
+  }
+]

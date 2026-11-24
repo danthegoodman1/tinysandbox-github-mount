@@ -1,0 +1,57 @@
+[
+  {
+    "name": "a truncated listing splits into child listings",
+    "fixture": "wide",
+    "fake": { "truncateRecursiveAbove": 6 },
+    "mount": { "token": "test-token", "graphql": false },
+    "steps": [
+      { "op": "requests", "expect": { "resolve": 1, "tree": 7 } },
+      {
+        "op": "readdir",
+        "path": "/",
+        "expect": [
+          { "name": "a", "fileType": "directory", "len": 0 },
+          { "name": "b", "fileType": "directory", "len": 0 },
+          { "name": "c", "fileType": "directory", "len": 0 },
+          { "name": "top.txt", "fileType": "file", "len": 4 }
+        ]
+      },
+      {
+        "op": "readdir",
+        "path": "/a",
+        "expect": [
+          { "name": "deep", "fileType": "directory", "len": 0 },
+          { "name": "f0.txt", "fileType": "file", "len": 3 },
+          { "name": "f1.txt", "fileType": "file", "len": 3 },
+          { "name": "f2.txt", "fileType": "file", "len": 3 },
+          { "name": "f3.txt", "fileType": "file", "len": 3 },
+          { "name": "f4.txt", "fileType": "file", "len": 3 }
+        ]
+      },
+      { "op": "stat", "path": "/a/deep/x.txt", "expect": { "fileType": "file", "len": 5 } },
+      { "op": "stat", "path": "/c/f4.txt", "expect": { "fileType": "file", "len": 3 } },
+      { "op": "read", "path": "/a/deep/x.txt", "expect": { "utf8": "deep\n" } }
+    ]
+  },
+  {
+    "name": "child listings within the limit need no further splitting",
+    "fixture": "wide",
+    "fake": { "truncateRecursiveAbove": 7 },
+    "mount": { "token": "test-token" },
+    "steps": [
+      { "op": "requests", "expect": { "resolve": 1, "tree": 5 } },
+      { "op": "stat", "path": "/a/deep/x.txt", "expect": { "fileType": "file", "len": 5 } }
+    ]
+  },
+  {
+    "name": "a truncated subdirectory listing splits from the subdirectory",
+    "fixture": "basic",
+    "fake": { "truncateRecursiveAbove": 2 },
+    "mount": { "token": "test-token", "subdir": "src" },
+    "steps": [
+      { "op": "requests", "expect": { "resolve": 1, "tree": 3 } },
+      { "op": "readdir", "path": "/lib", "expect": [{ "name": "mod.rs", "fileType": "file", "len": 14 }] },
+      { "op": "stat", "path": "/main.rs", "expect": { "fileType": "file", "len": 13 } }
+    ]
+  }
+]
