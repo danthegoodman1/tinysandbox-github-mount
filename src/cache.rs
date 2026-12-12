@@ -306,6 +306,31 @@ mod tests {
         (Oid::for_blob(text.as_bytes()), Arc::from(text.as_bytes()))
     }
 
+    #[tokio::test]
+    async fn slow_disk_jobs_leave_the_network_runtime_responsive() {
+        use std::time::Duration;
+
+        let runtime = crate::runtime::runtime().unwrap();
+        let timeout = Duration::from_secs(3);
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let (start, started) = tokio::sync::oneshot::channel();
+            let (release, released) = std::sync::mpsc::channel();
+            let job = runtime.spawn(super::disk_job(move || {
+                start.send(()).unwrap();
+                released.recv_timeout(timeout).unwrap()
+            }));
+            tokio::time::timeout(timeout, started).await.unwrap().unwrap();
+            held.push((release, job));
+        }
+        // Both network threads would be occupied if disk_job ran inline.
+        tokio::time::timeout(timeout, runtime.spawn(async {})).await.unwrap().unwrap();
+        for (release, job) in held {
+            release.send(()).unwrap();
+            job.await.unwrap().unwrap();
+        }
+    }
+
     #[test]
     fn evicts_least_recently_used() {
         let cache = BlobCache::new(10);

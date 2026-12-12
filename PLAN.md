@@ -16,7 +16,7 @@ Start with **Phase 1** for incorrect reads. The TypeScript fix in **Phase 2** an
 
 Add each shared behavior change to [the scenarios](spec/scenarios/) first. Use the existing fake responses for wire errors and controlled promises or barriers for races. Keep Rust and JS host tests for behavior the sequential scenarios cannot express.
 
-Run the [CI matrix](.github/workflows/ci.yml) after each phase. Compare bytes, errno, hook events and request counts. Use task counts and runtime dispatch counts as stable performance checks. Timings and memory figures below are local experiments against `ce997d0` with updated locks. The probes and comparison builds ran outside the source tree.
+Run the [CI matrix](.github/workflows/ci.yml) after each phase. Compare bytes, errno, hook events and request counts. Use task counts and runtime dispatch counts as stable performance checks. Each phase describes the original behavior at [`ce997d0`](https://github.com/danthegoodman1/tinysandbox-github-mount/tree/ce997d0) with updated locks. The ledgers record implementation results. Timing and memory probes ran locally outside the source tree.
 
 ## Phase 1 · Verify the bytes returned to readers
 
@@ -47,7 +47,7 @@ With a 100-byte large-file threshold and a 10-byte chunk, both implementations r
 
 **Goal** — Both README integrations compile as written in a consumer project.
 
-A strict consumer of the packed JS library failed with `TS2322` at `vfs: mount.sandboxVfs()`. The [declaration](js/src/mount.ts#L84) promises `Uint8Array`. The Node host expects `Buffer` or a response object. The [implementation](js/src/mount.ts#L399) already returns a Buffer in Node. The current type check includes only `src/`, and the host tests use JavaScript.
+A strict consumer of the packed JS library failed with `TS2322` at `vfs: mount.sandboxVfs()`. The [declaration](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/js/src/mount.ts#L84) promises `Uint8Array`. The Node host expects `Buffer` or a response object. The [implementation](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/js/src/mount.ts#L399) already returns a Buffer in Node. The current type check includes only `src/`, and the host tests use JavaScript.
 
 **Scope** — Derive the Node read result type from the available global Buffer type with a portable Uint8Array fallback. Keep both sync and promise forms. A declaration-only trial compiled with Node types and with DOM types alone.
 
@@ -59,7 +59,7 @@ A strict consumer of the packed JS library failed with `TS2322` at `vfs: mount.s
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Complete | Scope | 2A Refresh host baseline | [Cargo.lock](Cargo.lock) and [npm lock](js/package-lock.json) resolve Rust and Node 0.9.1 and js-runtime 0.4.1. Existing manifest ranges suffice. |
+| Complete | Scope | 2A Refresh host baseline | [Cargo.lock](Cargo.lock) and [npm lock](js/package-lock.json) resolve Rust and Node 0.9.1 and js-runtime 0.4.1. The baseline used the original ranges. Phase 5 raises the Rust minimum. |
 | Complete | Test | 2B Verify updated hosts | Rust tests and Clippy passed in both feature modes. Node 20 and 24 each passed 70 offline tests. Both languages replayed 49 scenarios and passed the separate anonymous live smoke tests. |
 | Complete | Work | 2C Align the Node result type | `SandboxBytes` in `js/src/mount.ts` resolves the consumer’s Buffer type with a Uint8Array fallback. |
 | Complete | Test | 2T Compile consumer examples | `js/test/node/consumer.ts` and `js/test/dom/consumer.ts` compile the emitted package via `npm run typecheck`. |
@@ -111,7 +111,7 @@ Rust creates a task per file before taking a permit. In a Linux release build wi
 
 - Validate each listing before scheduling children. Reject a truncated flat listing, malformed object IDs and missing blob sizes with `EIO`. Preserve skip-and-report for unsupported names and depth. Keep root errno rules and map child failures consistently.
 - Use a queue of child descriptors and a bounded set of workers. Feed validated entries directly into the index, discard responses promptly and stop taking jobs on terminal failure. Sort children as specified and finalize only after all work succeeds.
-- Apply the same scheduling bound to Rust prefetch batches and singles. Keep at most two active GraphQL batches within the configured limit. Give Rust directories file intervals like [JS directories](js/src/tree.ts#L91) so targeted prefetch visits only the selected subtree.
+- Apply the same scheduling bound to Rust prefetch batches and singles. Keep at most two active GraphQL batches within the configured limit. Give Rust directories file intervals like [JS directories](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/js/src/tree.ts#L91) so targeted prefetch visits only the selected subtree.
 
 **Completion gate** — No partial mount escapes. Live tasks scale with concurrency. A single-file prefetch visits one candidate regardless of repository size.
 
@@ -131,15 +131,15 @@ Rust creates a task per file before taking a permit. In a Linux release build wi
 
 **Goal** — Serve memory hits locally and release host capacity promptly when a remote read times out.
 
-The [sync adapter](src/vfs.rs#L71) blocks a host worker on a channel to a [second runtime](src/runtime.rs#L34). With two preconnected sandboxes sharing one blocking worker and a 35 ms deadline, a 200 ms read timed out. The next sandbox also exited 124 before sending its immediate request. The first read populated its cache after timeout.
+The [sync adapter](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/src/vfs.rs#L71) blocks a host worker on a channel to a [second runtime](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/src/runtime.rs#L34). With two preconnected sandboxes sharing one blocking worker and a 35 ms deadline, a 200 ms read timed out. The next sandbox also exited 124 before sending its immediate request. The first read populated its cache after timeout.
 
-Even [standalone memory hits](src/repo.rs#L143) spawn a task. In a release build without default features, 10,000 sequential warm operations on `basic/README.md` took a median of 57.6 ms for stat and 61.4 ms for read across three runs. A temporary inline-hit path took 0.52 ms and 1.08 ms respectively.
+Even [standalone memory hits](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/src/repo.rs#L143) spawn a task. In a release build without default features, 10,000 sequential warm operations on `basic/README.md` took a median of 57.6 ms for stat and 61.4 ms for read across three runs. A temporary inline-hit path took 0.52 ms and 1.08 ms respectively.
 
 **Scope**
 
-- First, answer mounted metadata and cached reads on the calling thread. Move the standalone test out of [feature-gated tests](tests/vfs.rs#L2). Today the no-default-features run executes zero integration tests.
+- First, answer mounted metadata and cached reads on the calling thread. Move the standalone test out of [feature-gated tests](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/tests/vfs.rs#L2). Today the no-default-features run executes zero integration tests.
 - Add `AsyncVfs` support for `Sandbox::builder().mount_async(...)` using tinysandbox 0.9.1. Raise the Rust dependency minimum when that API is used. Share one implementation of open modes, handle state, windows and close across both adapters. Keep `Vfs` and `VfsSnapshot` for existing users.
-- Observe `VfsContext` deadlines and cancellation during mounting, waiting, retries and reads. Preserve pooled connections across caller runtimes by isolating the private runtime to work that needs it. Cancel abandoned tasks explicitly. Move synchronous [disk cache I/O](src/cache.rs#L127) off the two network workers with bounded blocking jobs.
+- Observe `VfsContext` deadlines and cancellation during mounting, waiting, retries and reads. Preserve pooled connections across caller runtimes by isolating the private runtime to work that needs it. Cancel abandoned tasks explicitly. Move synchronous [disk cache I/O](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/src/cache.rs#L127) off the two network workers with bounded blocking jobs.
 
 **Completion gate** — The async mount leaves the shared blocking pool available during network waits. Warm repository calls dispatch no tasks. Both adapters preserve handle and request behavior. Sync snapshots still invalidate handles on restore and share the pinned commit on branch.
 
@@ -149,22 +149,22 @@ Even [standalone memory hits](src/repo.rs#L143) spawn a task. In a release build
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Work | 5A Inline memory hits | Missing: fast paths for `GithubRepo::{stat,readdir,read}` and standalone tests in `tests/repo.rs`. |
-| Incomplete | Work | 5B Share sync and async handle logic | Missing: `AsyncVfs` implementation, Cargo minimum, example and design update. |
-| Incomplete | Work | 5C Respect cancellation and isolate disk work | Missing: task lifetime management in `src/runtime.rs` and bounded disk reads and writes in `src/repo.rs`. |
-| Incomplete | Test | 5T Verify scheduling and compatibility | Missing: host contention, cancellation, disk, cross-runtime, shell and memory-hit tests. |
-| Incomplete | Gate | 5G Keep host capacity available | Missing: successful second sandbox, zero warm dispatches, both adapter suites and a warm shell comparison. |
+| Complete | Work | 5A Inline memory hits | `GithubRepo::ready` and the cache hit path in `load_one` complete on the caller. The release median for 10,000 warm operations was 0.71 ms for stat and 1.21 ms for read. |
+| Complete | Work | 5B Share sync and async handle logic | `src/vfs.rs` implements `AsyncVfs` and `Vfs` with shared handle preparation, windows, mode checks and close. `Cargo.toml` requires tinysandbox 0.9.1. The README covers both adapters. |
+| Complete | Work | 5C Respect cancellation and isolate disk work | `cancellable`, `AbortOnDrop`, cache load interests and bounded `disk_job` isolate waits and cancel abandoned requests. |
+| Complete | Test | 5T Verify scheduling and compatibility | `tests/vfs.rs` exercises both adapters, shared windows, snapshots and a one-worker pool. `tests/repo.rs` runs eight standalone tests in both feature modes. `slow_disk_jobs_leave_the_network_runtime_responsive` holds two disk jobs. |
+| Complete | Gate | 5G Keep host capacity available | The second sandbox read completed before the first timed out with an empty cache. Warm calls passed first-poll checks across runtimes. For 300 cached shell commands, release medians across seven runs were 2.02 ms sync and 4.58 ms async, with zero additional requests. Keep sync for warm workloads. |
 
 ## Phase 6 · Align retries after transport failures
 
 **Goal** — Equivalent failures consume the same retry budget in both packages.
 
-JS reads the response body [outside the retry handler](js/src/http.ts#L98). A first response whose stream disconnected failed after one attempt. Two header cases also diverged with `x-ratelimit-remaining` set to zero.
+JS reads the response body [outside the retry handler](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/js/src/http.ts#L98). A first response whose stream disconnected failed after one attempt. Two header cases also diverged with `x-ratelimit-remaining` set to zero.
 
 | Response | Rust | JS |
 | --- | --- | --- |
-| 403, no reset time, 10 ms base delay and 1 ms ceiling | Stopped with `EIO` | Retried immediately because [the absent header becomes zero](js/src/http.ts#L38) |
-| 503, reset time `4102444800`, default ceiling | [Ignored the reset](src/client.rs#L396) and retried | Stopped with `EIO` |
+| 403, no reset time, 10 ms base delay and 1 ms ceiling | Stopped with `EIO` | Retried immediately because [the absent header becomes zero](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/js/src/http.ts#L38) |
+| 503, reset time `4102444800`, default ceiling | [Ignored the reset](https://github.com/danthegoodman1/tinysandbox-github-mount/blob/ce997d0/src/client.rs#L396) and retried | Stopped with `EIO` |
 
 **Scope** — Treat a dropped body stream as a transport failure. For every retryable status, prefer Retry-After, then a valid reset time when quota is exhausted, then exponential backoff. Keep cancellation, invalid content and hash mismatches out of the retry loop.
 

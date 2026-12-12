@@ -41,7 +41,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`build()` instead of `connect()` performs no I/O; the first filesystem
+The example uses `mount` for a prefetched workload. This synchronous
+adapter supports snapshots and keeps warm operations inline. For lazy
+network reads, use `mount_async` with tinysandbox 0.9.1 or later. It honors
+execution deadlines and leaves the sandbox's blocking workers available.
+
+```rust no_run
+let sandbox = Sandbox::builder().mount_async("repo", vfs).cwd("/repo").build();
+```
+
+`build()` performs no I/O. The first filesystem
 operation mounts. `GithubRepo` offers the same mount through an async API,
 and building with `default-features = false` drops the tinysandbox dependency.
 

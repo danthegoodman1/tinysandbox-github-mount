@@ -31,9 +31,10 @@ async fn mounts_tinysandbox_at_a_pinned_commit() {
         .await
         .expect("prefetch");
     assert_eq!(report.failed, 0);
+    assert_eq!(report.remaining, 0);
     assert!(report.files >= 6, "{report:?}");
 
-    let sandbox = Sandbox::builder().mount("repo", vfs).cwd("/repo").build();
+    let sandbox = Sandbox::builder().mount_async("repo", vfs).cwd("/repo").build();
     let result = sandbox.exec("ls src/vfs").await;
     assert!(result.stdout.contains("mount.rs\n"), "{}", result.stdout);
     let result = sandbox.exec("grep -c MAX_PATH_DEPTH src/vfs/path.rs").await;

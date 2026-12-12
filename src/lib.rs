@@ -16,7 +16,7 @@
 //!     .token(std::env::var("GITHUB_TOKEN").unwrap_or_default())
 //!     .connect()
 //!     .await?;
-//! let sandbox = Sandbox::builder().mount("repo", vfs).build();
+//! let sandbox = Sandbox::builder().mount_async("repo", vfs).build();
 //! let result = sandbox.exec("grep -rn MountedVfs /repo/src | head").await;
 //! println!("{}", result.stdout);
 //! # Ok(())
