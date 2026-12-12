@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { BlobCache, GithubMount, GithubVfsError } from "../dist/index.js";
 import { createFakeGithub } from "./fake-github.mjs";
-import { fakeFor, loadFixture, scenarioOptions } from "./helpers.mjs";
+import { fakeFor, gitBlobSha, loadFixture, scenarioOptions } from "./helpers.mjs";
 
 const TOKEN = "test-token";
 
@@ -93,18 +93,56 @@ test("mounts sharing a BlobCache reuse each other's blobs", async () => {
   assert.equal(second.github.counts.blob, 0);
 });
 
-test("BlobCache evicts least recently used blobs", () => {
+test("BlobCache verifies seeds, owns its bytes and evicts the least recently used blob", async () => {
   const cache = new BlobCache({ maxBytes: 10 });
-  cache.set("a", new Uint8Array(4));
-  cache.set("b", new Uint8Array(4));
-  cache.get("a");
-  cache.set("c", new Uint8Array(4));
-  assert.ok(cache.has("a"));
-  assert.ok(!cache.has("b"));
-  assert.ok(cache.has("c"));
+  const [a, b, c, large] = ["aaaa", "bbbb", "cccc", "01234567890"].map((s) => Buffer.from(s));
+  const sha = gitBlobSha(a);
+  const seed = cache.set(sha, a);
+  a.fill(0);
+  await seed;
+  await assert.rejects(cache.set(sha, b), { code: "EIO" });
+  await cache.set(gitBlobSha(b), b);
+  cache.get(sha).fill(0);
+  await cache.set(gitBlobSha(c), c);
+  assert.equal(Buffer.from(cache.get(sha)).toString(), "aaaa");
+  assert.ok(!cache.has(gitBlobSha(b)));
+  assert.ok(cache.has(gitBlobSha(c)));
+  await cache.set(gitBlobSha(large), large);
   assert.equal(cache.bytes, 8);
-  cache.set("huge", new Uint8Array(11));
-  assert.ok(!cache.has("huge"));
+});
+
+test("store callbacks cannot modify the verified bytes held by a handle", async () => {
+  for (const hit of [true, false]) {
+    const stored = Buffer.from("# basic\n\nhello\n");
+    const blobStore = { get: () => hit ? stored : null, put: (_, bytes) => bytes.fill(0) };
+    const { vfs } = await openBasic({ blobStore });
+    const handle = vfs.open("/README.md");
+    const buffer = new Uint8Array(15);
+    await vfs.readAt(handle, 0, buffer);
+    stored.fill(0);
+    assert.equal(vfs.readAt(handle, 0, buffer), 15);
+    assert.equal(Buffer.from(buffer).toString(), "# basic\n\nhello\n");
+  }
+});
+
+test("a bad range leaves the handle retryable and a CORS-hidden header permits a length check", async () => {
+  const fake = fakeFor("basic");
+  let attempt = 0;
+  const vfs = await GithubMount.open({
+    ...scenarioOptions("basic", { largeFileBytes: 10, rangeChunkBytes: 5 }, fake),
+    async fetch(url, init) {
+      if (!init.headers.Range) return fake.fetch(url, init);
+      const response = new Response("hello", { status: 206 });
+      if (++attempt === 2) Object.defineProperty(response, "type", { value: "cors" });
+      return response;
+    },
+  });
+  const h = vfs.open("/README.md");
+  const buf = new Uint8Array(5);
+  await assert.rejects(vfs.readAt(h, 9, buf), { code: "EIO" });
+  assert.equal(await vfs.readAt(h, 9, buf), 5);
+  assert.equal(vfs.readAt(h, 9, buf), 5);
+  assert.equal(attempt, 2);
 });
 
 test("a blob store is read before the network and written after a fetch", async () => {

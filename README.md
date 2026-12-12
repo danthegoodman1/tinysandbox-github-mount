@@ -49,6 +49,9 @@ expiring App tokens, a shared `BlobCache`, a persistent `cache_dir`, an error
 hook, a custom HTTP `Transport`, and the readahead, range, and retry limits.
 [spec/README.md](spec/README.md) lists every option and default.
 
+When seeding a cache directly, handle the result of `cache.insert(oid, bytes)?`.
+It now verifies the Git SHA and returns an integrity error on mismatch.
+
 ## TypeScript
 
 ```ts

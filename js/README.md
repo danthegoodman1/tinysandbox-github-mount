@@ -104,6 +104,10 @@ const a = await GithubMount.open({ owner, repo, ref: "main", cache });
 const b = await GithubMount.open({ owner, repo, ref: "v2", cache });
 ```
 
+To seed the cache, use `await cache.set(sha, bytes)`. This operation now
+verifies the Git blob SHA asynchronously and rejects mismatches with `EIO`.
+Public reads return a copy. Store callbacks receive their own copies, too.
+
 A `blobStore` adds a persistent layer, such as the Cache API, KV, or
 IndexedDB. The mount reads it on a memory miss, before the network, and writes
 every verified fetch to it:

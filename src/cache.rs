@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::error::{ErrorKind, GithubError, GithubResult};
 use crate::oid::Oid;
 
 /// Byte-bounded LRU of blob bodies keyed by SHA. Share one across mounts with
@@ -58,7 +59,15 @@ impl BlobCache {
 
     /// Caches a body, evicting least recently used entries to fit. A body
     /// larger than the whole cache is not kept.
-    pub fn insert(&self, oid: Oid, data: Arc<[u8]>) {
+    pub fn insert(&self, oid: Oid, data: Arc<[u8]>) -> GithubResult<()> {
+        if Oid::for_blob(&data) != oid {
+            return Err(GithubError::new(ErrorKind::Integrity, format!("cache entry does not match {oid}")));
+        }
+        self.insert_verified(oid, data);
+        Ok(())
+    }
+
+    pub(crate) fn insert_verified(&self, oid: Oid, data: Arc<[u8]>) {
         let len = data.len() as u64;
         if len > self.max_bytes {
             return;
@@ -162,10 +171,10 @@ mod tests {
         let (a, a_data) = blob("aaaa");
         let (b, b_data) = blob("bbbb");
         let (c, c_data) = blob("cccc");
-        cache.insert(a, a_data);
-        cache.insert(b, b_data);
+        cache.insert(a, a_data).unwrap();
+        cache.insert(b, b_data).unwrap();
         assert!(cache.get(&a).is_some());
-        cache.insert(c, c_data);
+        cache.insert(c, c_data).unwrap();
         assert!(cache.contains(&a));
         assert!(!cache.contains(&b));
         assert!(cache.contains(&c));
@@ -176,7 +185,7 @@ mod tests {
     fn skips_bodies_larger_than_the_cache() {
         let cache = BlobCache::new(3);
         let (a, a_data) = blob("aaaa");
-        cache.insert(a, a_data);
+        cache.insert(a, a_data).unwrap();
         assert!(cache.is_empty());
     }
 }

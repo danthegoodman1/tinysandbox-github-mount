@@ -1,6 +1,6 @@
-import { beginLoad, loadingOf, type BlobCache, type PendingLoad } from "./cache.js";
+import { cacheState, beginLoad, loadingOf, type BlobCache, type PendingLoad } from "./cache.js";
 import { GithubVfsError, fail, readError } from "./errors.js";
-import { HttpClient, type HttpResult } from "./http.js";
+import { HttpClient } from "./http.js";
 import { resolveOptions, type GithubMountOptions, type ResolvedOptions } from "./options.js";
 import { TreeIndex, validName, type FileNode, type TreeEntry } from "./tree.js";
 import { Semaphore, compareUtf8, encodeSegments, forEachLimited, gitBlobSha, isPromiseLike, pathComponents, utf8 } from "./util.js";
@@ -254,7 +254,7 @@ export class GithubMount {
     if (buffer.length === 0 || offset >= file.len) return 0;
     if (file.len > this.#options.largeFileBytes) return this.#readLarge(state, offset, buffer, signal);
 
-    const bytes = state.bytes ?? this.cache.get(file.sha);
+    const bytes = state.bytes ?? cacheState(this.cache).get(file.sha);
     if (bytes !== undefined) {
       state.bytes = bytes;
       return copyInto(bytes, offset, buffer);
@@ -318,7 +318,7 @@ export class GithubMount {
       await forEachLimited(candidates, this.#options.concurrency, async (file) => {
         const bytes = await this.#fromStore(file);
         if (bytes) {
-          this.cache.set(file.sha, bytes);
+          cacheState(this.cache).set(file.sha, bytes);
           loaded(file);
         } else missing.push(file);
       });
@@ -354,7 +354,7 @@ export class GithubMount {
         for (const [index, file] of batch.entries()) {
           const bytes = results.get(file.sha);
           if (bytes) {
-            this.cache.set(file.sha, bytes);
+            cacheState(this.cache).set(file.sha, bytes);
             loaded(file);
           } else fallback.push(file);
           loads[index]!.resolve(bytes);
@@ -444,7 +444,7 @@ export class GithubMount {
 
   async #loadWith(file: FileNode, signal: AbortSignal | undefined, fetchBlob: () => Promise<Uint8Array>): Promise<Uint8Array> {
     for (;;) {
-      const cached = this.cache.get(file.sha);
+      const cached = cacheState(this.cache).get(file.sha);
       if (cached !== undefined) return cached;
       const pending = loadingOf(this.cache, file.sha);
       if (pending !== undefined) {
@@ -460,7 +460,7 @@ export class GithubMount {
       const load = beginLoad(this.cache, file.sha);
       try {
         const bytes = await fetchBlob();
-        this.cache.set(file.sha, bytes);
+        cacheState(this.cache).set(file.sha, bytes);
         load.resolve(bytes);
         return bytes;
       } catch (error) {
@@ -489,7 +489,7 @@ export class GithubMount {
     } finally {
       for (const [index, extra] of extras.entries()) {
         const bytes = results.get(extra.sha);
-        if (bytes) this.cache.set(extra.sha, bytes);
+        if (bytes) cacheState(this.cache).set(extra.sha, bytes);
         loads[index]!.resolve(bytes);
       }
     }
@@ -565,27 +565,21 @@ export class GithubMount {
 
   /** One REST or raw request for a whole blob, verified against its SHA. */
   async #fetchSingle(file: FileNode, signal: AbortSignal | undefined): Promise<Uint8Array> {
-    const response = await this.#bodyRequest(file, undefined, signal);
-    const bytes = response.bytes;
-    if (bytes.length !== file.len || (await gitBlobSha(bytes)) !== file.sha) {
-      const error = new GithubVfsError("EIO", `blob ${file.sha} (${file.repoPath.join("/")}) failed its integrity check`);
-      this.#report(error);
-      throw error;
-    }
+    const bytes = await this.#bodyRequest(file, undefined, signal);
     await this.#toStore(file.sha, bytes);
     return bytes;
   }
 
-  #bodyRequest(file: FileNode, range: [number, number] | undefined, signal: AbortSignal | undefined): Promise<HttpResult> {
+  #bodyRequest(file: FileNode, range: [number, number] | undefined, signal: AbortSignal | undefined): Promise<Uint8Array> {
     const options = this.#options;
     const headers: Record<string, string> = {};
     if (range) headers.Range = `bytes=${range[0]}-${range[1] - 1}`;
     const repo = `${encodeURIComponent(this.owner)}/${encodeURIComponent(this.repo)}`;
     if (this.#http.hasToken || options.rawBaseUrl === null) {
       headers.Accept = "application/vnd.github.raw";
-      return this.#http.send({ kind: "blob", url: `${options.apiBaseUrl}/repos/${repo}/git/blobs/${file.sha}`, headers, signal });
+      return this.#http.content({ kind: "blob", url: `${options.apiBaseUrl}/repos/${repo}/git/blobs/${file.sha}`, headers, signal }, file, range);
     }
-    return this.#http.send({ kind: "raw", url: `${options.rawBaseUrl}/${repo}/${this.commit}/${encodeSegments(file.repoPath)}`, headers, signal });
+    return this.#http.content({ kind: "raw", url: `${options.rawBaseUrl}/${repo}/${this.commit}/${encodeSegments(file.repoPath)}`, headers, signal }, file, range);
   }
 
   #readLarge(state: Handle, offset: number, buffer: Uint8Array, signal: AbortSignal | undefined): number | Promise<number> {
@@ -597,14 +591,7 @@ export class GithubMount {
     const size = window && offset === window.start + window.bytes.length ? Math.min(window.size * 2, 8 * chunk) : chunk;
     const end = Math.min(offset + size, state.file.len);
     return this.#bodyRequest(state.file, [offset, end], signal).then(
-      (response) => {
-        let bytes = response.bytes;
-        if (response.status === 200 && bytes.length === state.file.len) bytes = bytes.slice(offset, end);
-        if (bytes.length !== end - offset) {
-          const error = new GithubVfsError("EIO", `range ${offset}-${end} of ${state.file.sha} returned ${bytes.length} bytes`);
-          this.#report(error);
-          throw error;
-        }
+      (bytes) => {
         state.window = { start: offset, bytes, size };
         return copyInto(bytes, 0, buffer);
       },
@@ -618,8 +605,9 @@ export class GithubMount {
     const store = this.#options.blobStore;
     if (!store) return undefined;
     try {
-      const bytes = await store.get(file.sha);
-      if (!bytes) return undefined;
+      const stored = await store.get(file.sha);
+      if (!stored) return undefined;
+      const bytes = new Uint8Array(stored);
       if (bytes.length === file.len && (await gitBlobSha(bytes)) === file.sha) return bytes;
       this.#report(new GithubVfsError("EIO", `blob store entry for ${file.sha} failed its integrity check`));
     } catch (error) {
@@ -632,7 +620,7 @@ export class GithubMount {
     const store = this.#options.blobStore;
     if (!store) return;
     try {
-      await store.put(sha, bytes);
+      await store.put(sha, bytes.slice());
     } catch (error) {
       this.#report(new GithubVfsError("EIO", `blob store put ${sha} failed`, { cause: error }));
     }

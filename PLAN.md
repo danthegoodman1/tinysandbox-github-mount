@@ -38,10 +38,10 @@ With a 100-byte large-file threshold and a 10-byte chunk, both implementations r
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Work | 1A Validate ranges and whole reads | Missing: span checks in [Rust](src/client.rs#L212) and [JS](js/src/mount.ts#L588), plus full verification in [GithubRepo::read](src/repo.rs#L165). |
-| Incomplete | Work | 1B Protect verified cache entries | Missing: checked [Rust writes](src/cache.rs#L61), [JS ownership](js/src/cache.ts#L31), store copies and migration notes. |
-| Incomplete | Test | 1T Cover wire faults and aliases | Missing: new cases in `reads.json`, `tests/repo.rs` and `js/test/mount.test.mjs`. |
-| Incomplete | Gate | 1G Correct bytes or EIO | Missing: passing regressions, unchanged valid range counts and a clean reread after error. |
+| Complete | Work | 1A Validate ranges and whole reads | `Client::content`, `HttpClient.content` and `GithubRepo::read` validate spans, size and complete bodies. |
+| Complete | Work | 1B Protect verified cache entries | `BlobCache::insert`, async `BlobCache.set`, internal borrowing and store copies. Both READMEs describe migration. |
+| Complete | Test | 1T Cover wire faults and aliases | `reads.json`, `tests/repo.rs`, `tests/vfs.rs` and `js/test/mount.test.mjs` cover corruption, CORS, aliasing and retrying a handle. |
+| Complete | Gate | 1G Correct bytes or EIO | Both scenario runners preserved valid range counts and rejected malformed responses. The same-handle tests passed in Rust and JS. |
 
 ## Phase 2 · Make the published adapters type-check
 

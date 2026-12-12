@@ -1,3 +1,6 @@
+import { GithubVfsError } from "./errors.js";
+import { gitBlobSha } from "./util.js";
+
 export interface BlobCacheOptions {
   /** Byte budget for cached blob bodies. Default 256 MiB. */
   maxBytes?: number;
@@ -9,14 +12,42 @@ export interface BlobCacheOptions {
  */
 export class BlobCache {
   readonly maxBytes: number;
-  readonly #entries = new Map<string, Uint8Array>();
-  #bytes = 0;
-
   constructor(options: BlobCacheOptions = {}) {
     const maxBytes = options.maxBytes ?? 256 * 1024 * 1024;
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("maxBytes must be a non-negative safe integer");
     this.maxBytes = maxBytes;
+    states.set(this, new CacheState(maxBytes));
   }
+
+  get bytes(): number { return cacheState(this).bytes; }
+  get size(): number { return cacheState(this).size; }
+  has(sha: string): boolean { return cacheState(this).has(sha); }
+  delete(sha: string): boolean { return cacheState(this).delete(sha); }
+  clear(): void { cacheState(this).clear(); }
+
+  /** Returns a private copy so callers cannot change verified data. */
+  get(sha: string): Uint8Array | undefined {
+    return cacheState(this).get(sha)?.slice();
+  }
+
+  /** Seeds a verified entry. Oversized bodies are not retained. */
+  async set(sha: string, bytes: Uint8Array): Promise<void> {
+    const owned = new Uint8Array(bytes);
+    if (await gitBlobSha(owned) !== sha) throw new GithubVfsError("EIO", `cache entry does not match ${sha}`);
+    cacheState(this).set(sha, owned);
+  }
+}
+
+// Only package internals may borrow or publish a verified array without copying.
+const states = new WeakMap<BlobCache, CacheState>();
+export function cacheState(cache: BlobCache): CacheState {
+  return states.get(cache)!;
+}
+
+class CacheState {
+  constructor(readonly maxBytes: number) {}
+  readonly #entries = new Map<string, Uint8Array>();
+  #bytes = 0;
 
   /** Total bytes held. */
   get bytes(): number {

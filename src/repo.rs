@@ -7,7 +7,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 use crate::cache::{BlobCache, DiskCache};
-use crate::client::{Client, GraphqlBlob, Range, TreeEntry};
+use crate::client::{Client, GraphqlBlob, TreeEntry};
 use crate::config::{Builder, Config};
 use crate::error::{ErrorKind, GithubError, GithubResult};
 use crate::oid::{Oid, is_full_sha};
@@ -173,8 +173,7 @@ impl GithubRepo {
             if file.len <= this.inner.config.large_file_bytes {
                 this.load(&mounted, index).await
             } else {
-                let range = Range { start: 0, end: file.len };
-                Ok(this.fetch_range(&mounted, index, range).await?.into())
+                Ok(this.inner.client.content(&mounted.commit, file, None).await?.into())
             }
         })
         .await
@@ -418,47 +417,13 @@ impl GithubRepo {
 
     /// One request for a whole blob, checked against its SHA.
     async fn fetch_whole(&self, mounted: &Mounted, file: &FileInfo) -> GithubResult<Arc<[u8]>> {
-        let client = &self.inner.client;
-        let data = if self.inner.config.uses_raw() {
-            client.raw(&mounted.commit, &self.repo_path(file), None).await?
-        } else {
-            client.blob(file.oid, None).await?
-        };
-        if Oid::for_blob(&data) != file.oid {
-            let error = GithubError::new(
-                ErrorKind::Integrity,
-                format!("/{} did not hash to blob {}", file.path, file.oid),
-            );
-            self.inner.config.report(&error);
-            return Err(error);
-        }
+        let data = self.inner.client.content(&mounted.commit, file, None).await?;
         Ok(self.store(file.oid, data))
     }
 
-    /// Fetches `range` of a file without caching it.
-    pub(crate) async fn fetch_range(&self, mounted: &Mounted, index: usize, range: Range) -> GithubResult<Vec<u8>> {
-        let file = &mounted.tree.files()[index];
-        let client = &self.inner.client;
-        let data = if self.inner.config.uses_raw() {
-            client.raw(&mounted.commit, &self.repo_path(file), Some(range)).await?
-        } else {
-            client.blob(file.oid, Some(range)).await?
-        };
-        if data.len() as u64 != range.end - range.start {
-            let error = GithubError::new(
-                ErrorKind::InvalidResponse,
-                format!(
-                    "range {}-{} of /{} returned {} bytes",
-                    range.start,
-                    range.end,
-                    file.path,
-                    data.len()
-                ),
-            );
-            self.inner.config.report(&error);
-            return Err(error);
-        }
-        Ok(data)
+    #[cfg(feature = "tinysandbox")]
+    pub(crate) async fn fetch_range(&self, mounted: &Mounted, index: usize, range: crate::client::Range) -> GithubResult<Vec<u8>> {
+        self.inner.client.content(&mounted.commit, &mounted.tree.files()[index], Some(range)).await
     }
 
     async fn prefetch_inner(&self, options: PrefetchOptions) -> GithubResult<PrefetchReport> {
@@ -628,21 +593,14 @@ impl GithubRepo {
             disk.put(&oid, &data);
         }
         let data: Arc<[u8]> = data.into();
-        self.inner.cache.insert(oid, Arc::clone(&data));
+        self.inner.cache.insert_verified(oid, Arc::clone(&data));
         data
     }
 
     fn load_from_disk(&self, file: &FileInfo) -> Option<Arc<[u8]>> {
         let data: Arc<[u8]> = self.inner.disk.as_ref()?.get(&file.oid)?.into();
-        self.inner.cache.insert(file.oid, Arc::clone(&data));
+        self.inner.cache.insert_verified(file.oid, Arc::clone(&data));
         Some(data)
-    }
-
-    fn repo_path(&self, file: &FileInfo) -> String {
-        match &self.inner.config.subdir {
-            Some(subdir) => format!("{subdir}/{}", file.path),
-            None => file.path.to_string(),
-        }
     }
 
     fn is_loading(&self, oid: Oid) -> bool {

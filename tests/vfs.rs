@@ -281,3 +281,22 @@ async fn a_sandbox_runs_shell_commands_against_the_mount() {
     assert!(fake.count("graphql") <= 3, "graphql requests: {}", fake.count("graphql"));
     assert!(fake.count("blob") <= 1, "blob requests: {}", fake.count("blob"));
 }
+
+#[test]
+fn invalid_window_does_not_poison_the_handle() {
+    let fake = FakeGithub::new("basic", FakeOptions {
+        faults: vec![Fault {
+            kind: "raw".into(), status: 206, times: 1,
+            headers: vec![("Content-Range".into(), "bytes 0-4/15".into())],
+            body: b"# bas".to_vec(),
+        }],
+        ..Default::default()
+    });
+    let vfs = builder(&fake, "basic").large_file_bytes(10).range_chunk_bytes(5).build().unwrap();
+    let handle = vfs.open("/README.md", OpenMode::read_only()).unwrap();
+    let mut buf = [0; 5];
+    assert_eq!(vfs.read_at(handle, 9, &mut buf).unwrap_err().errno(), Errno::EIO);
+    assert_eq!(vfs.read_at(handle, 9, &mut buf).unwrap(), 5);
+    assert_eq!(&buf, b"hello");
+    assert_eq!(fake.count("raw"), 2);
+}

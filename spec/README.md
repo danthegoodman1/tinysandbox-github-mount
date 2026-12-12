@@ -144,8 +144,11 @@ children in readdir order. Readahead and prefetch use it.
   offset. Its size is `rangeChunkBytes`, or double the previous window's size
   (capped at 8 × `rangeChunkBytes`) when the read starts exactly where the
   previous window ended. Ranges are clipped to the file. They use the same
-  endpoint choice as whole blobs (never GraphQL). A range response of the
-  wrong length is `EIO`; ranges are not hash-checked.
+  endpoint choice as whole blobs (never GraphQL). A 206 must match the requested length,
+  offset and inclusive end in `Content-Range`. The total must match the tree
+  size or be `*`. Only a CORS-filtered response can omit that header.
+  Partial spans cannot be hash-checked. A 200 must be the complete file and
+  pass size and Git SHA checks before slicing. A mismatch is `EIO`.
 - **Prefetch** (`path` default `/`, `maxFileBytes` default
   `batchMaxFileBytes`, capped at `largeFileBytes`) loads every uncached file
   under `path`, in mount order, of non-zero `len` up to `maxFileBytes`. With

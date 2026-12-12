@@ -37,3 +37,21 @@ async fn interrupted_transfer_retries_once_without_reporting_failure() {
     assert_eq!(&*repo.read("/README.md").await.unwrap(), b"# basic\n\nhello\n");
     assert_eq!(fake.count("raw"), 2);
 }
+
+#[tokio::test]
+async fn large_standalone_reads_and_cache_seeding_require_matching_bytes() {
+    let fake = FakeGithub::new("basic", FakeOptions {
+        faults: vec![support::Fault {
+            kind: "raw".into(), status: 200, times: 1, headers: vec![], body: vec![b'x'; 5000],
+        }],
+        ..Default::default()
+    });
+    let repo = builder(fake.clone()).large_file_bytes(100).build_repo().unwrap();
+    let sha = tinysandbox_github::Oid::for_blob(b"# basic\n\nhello\n");
+    assert_eq!(repo.cache().insert(sha, Arc::from(&b"wrong"[..])).unwrap_err().errno_name(), "EIO");
+    assert!(repo.cache().is_empty());
+    assert_eq!(repo.read("/data/large.txt").await.unwrap_err().errno_name(), "EIO");
+    assert_eq!(repo.read("/data/large.txt").await.unwrap().len(), 5000);
+    assert_eq!(fake.count("raw"), 2);
+    assert!(repo.cache().is_empty());
+}
