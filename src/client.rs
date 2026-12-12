@@ -9,8 +9,8 @@ use serde::Deserialize;
 use crate::config::Config;
 use crate::error::{ErrorKind, GithubError, GithubResult};
 use crate::oid::Oid;
-use crate::tree::FileInfo;
 use crate::transport::{HttpRequest, HttpResponse, Method};
+use crate::tree::FileInfo;
 
 /// Characters kept literal in a path segment: RFC 3986 unreserved.
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -91,9 +91,15 @@ pub(crate) struct Range {
 
 impl Range {
     fn matches(self, header: &str, len: u64) -> bool {
-        let Some((unit, span)) = header.trim().split_once(' ') else { return false };
-        let Some((bounds, total)) = span.split_once('/') else { return false };
-        let Some((start, end)) = bounds.split_once('-') else { return false };
+        let Some((unit, span)) = header.trim().split_once(' ') else {
+            return false;
+        };
+        let Some((bounds, total)) = span.split_once('/') else {
+            return false;
+        };
+        let Some((start, end)) = bounds.split_once('-') else {
+            return false;
+        };
         unit.eq_ignore_ascii_case("bytes")
             && start.parse() == Ok(self.start)
             && end.parse() == Ok(self.end - 1)
@@ -148,8 +154,7 @@ impl Client {
                 .with_status(404),
             )),
             422 => Err(self.fail(
-                GithubError::new(ErrorKind::NotFound, format!("ref {git_ref:?} not found"))
-                    .with_status(422),
+                GithubError::new(ErrorKind::NotFound, format!("ref {git_ref:?} not found")).with_status(422),
             )),
             _ => Err(self.fail(status_error(&response, "resolve ref"))),
         }
@@ -174,15 +179,18 @@ impl Client {
                 })?;
                 if (!recursive && json.truncated)
                     || json.tree.iter().any(|e| {
-                        e.kind == "blob" && match e.size {
-                            None => true,
-                            Some(0) => e.sha != Oid::for_blob(b""),
-                            Some(_) => false,
-                        }
+                        e.kind == "blob"
+                            && match e.size {
+                                None => true,
+                                Some(0) => e.sha != Oid::for_blob(b""),
+                                Some(_) => false,
+                            }
                     })
                 {
-                    return Err(self.fail(GithubError::new(ErrorKind::InvalidResponse,
-                        format!("tree {treeish}: incomplete listing"))));
+                    return Err(self.fail(GithubError::new(
+                        ErrorKind::InvalidResponse,
+                        format!("tree {treeish}: incomplete listing"),
+                    )));
                 }
                 Ok(TreeListing {
                     truncated: json.truncated,
@@ -190,8 +198,7 @@ impl Client {
                 })
             }
             404 => Err(self.fail(
-                GithubError::new(ErrorKind::NotFound, format!("tree {treeish} not found"))
-                    .with_status(404),
+                GithubError::new(ErrorKind::NotFound, format!("tree {treeish} not found")).with_status(404),
             )),
             422 => Err(self.fail(
                 GithubError::new(ErrorKind::NotADirectory, format!("{treeish} is not a tree"))
@@ -210,30 +217,53 @@ impl Client {
     }
 
     /// Verify complete bodies even if a server ignored Range.
-    pub async fn content(&self, commit: &str, file: &FileInfo, range: Option<Range>) -> GithubResult<Vec<u8>> {
+    pub async fn content(
+        &self,
+        commit: &str,
+        file: &FileInfo,
+        range: Option<Range>,
+    ) -> GithubResult<Vec<u8>> {
         let config = &self.config;
-        let (kind, mut request) = if let Some(base) = config.raw_base_url.as_ref().filter(|_| config.uses_raw()) {
-            let path = match &config.subdir {
-                Some(dir) => format!("{dir}/{}", file.path),
-                None => file.path.to_string(),
+        let (kind, mut request) =
+            if let Some(base) = config.raw_base_url.as_ref().filter(|_| config.uses_raw()) {
+                let path = match &config.subdir {
+                    Some(dir) => format!("{dir}/{}", file.path),
+                    None => file.path.to_string(),
+                };
+                let url = format!(
+                    "{base}/{}/{}/{commit}/{}",
+                    encode_segment(&config.owner),
+                    encode_segment(&config.repo),
+                    encode_path(&path)
+                );
+                (
+                    Kind::Raw,
+                    HttpRequest {
+                        method: Method::Get,
+                        url,
+                        headers: vec![],
+                        body: None,
+                    },
+                )
+            } else {
+                let url = format!("{}/git/blobs/{}", self.repo_url(), file.oid);
+                (Kind::Blob, get(url, "application/vnd.github.raw"))
             };
-            let url = format!("{base}/{}/{}/{commit}/{}",
-                encode_segment(&config.owner), encode_segment(&config.repo), encode_path(&path));
-            (Kind::Raw, HttpRequest { method: Method::Get, url, headers: vec![], body: None })
-        } else {
-            let url = format!("{}/git/blobs/{}", self.repo_url(), file.oid);
-            (Kind::Blob, get(url, "application/vnd.github.raw"))
-        };
         add_range(&mut request, range);
         let response = self.send(kind, request).await?;
-        let invalid = |reason: &str| self.fail(GithubError::new(
-            ErrorKind::InvalidResponse, format!("/{}: {reason}", file.path),
-        ).with_status(response.status));
+        let invalid = |reason: &str| {
+            self.fail(
+                GithubError::new(ErrorKind::InvalidResponse, format!("/{}: {reason}", file.path))
+                    .with_status(response.status),
+            )
+        };
         match (response.status, range) {
             (200, _) => {}
             (206, Some(span)) => {
                 if response.body.len() as u64 != span.end - span.start
-                    || !response.header("content-range").is_some_and(|h| span.matches(h, file.len))
+                    || !response
+                        .header("content-range")
+                        .is_some_and(|h| span.matches(h, file.len))
                 {
                     return Err(invalid("inconsistent partial response"));
                 }
@@ -247,7 +277,8 @@ impl Client {
         let body = response.body;
         if body.len() as u64 != file.len || Oid::for_blob(&body) != file.oid {
             return Err(self.fail(GithubError::new(
-                ErrorKind::Integrity, format!("/{} does not match blob {}", file.path, file.oid),
+                ErrorKind::Integrity,
+                format!("/{} does not match blob {}", file.path, file.oid),
             )));
         }
         if let Some(span) = range
@@ -421,13 +452,13 @@ fn retry_delay(response: &HttpResponse, retry: u32, base: Duration) -> Option<Du
         && let Some(reset) = response
             .header("x-ratelimit-reset")
             .and_then(|value| value.trim().parse::<u64>().ok())
-        {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            return Some(Duration::from_secs(reset.saturating_sub(now)));
-        }
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        return Some(Duration::from_secs(reset.saturating_sub(now)));
+    }
     Some(base.saturating_mul(1 << retry.min(20)))
 }
 

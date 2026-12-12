@@ -525,7 +525,9 @@ impl Transport for Gate {
     fn send(&self, request: HttpRequest) -> TransportFuture {
         let pause = matches!(classify(&request.url), "blob" | "raw");
         let response = self.fake.send(request);
-        if !pause { return response; }
+        if !pause {
+            return response;
+        }
         let finished = OnDrop(self.stopped.clone());
         let permits = self.resume.clone();
         self.started.notify_one();

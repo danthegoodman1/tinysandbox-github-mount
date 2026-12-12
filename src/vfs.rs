@@ -57,7 +57,11 @@ impl Handle {
             return false;
         }
         if self.window.is_none() && file.len > 0 {
-            let Some(data) = repo.cache().get(&file.oid).filter(|data| data.len() as u64 == file.len) else {
+            let Some(data) = repo
+                .cache()
+                .get(&file.oid)
+                .filter(|data| data.len() as u64 == file.len)
+            else {
                 return false;
             };
             self.window = Some(Window {

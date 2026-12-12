@@ -23,8 +23,15 @@ pub(crate) struct FileInfo {
 }
 
 pub(crate) enum Node {
-    File { name: Box<str>, index: usize },
-    Dir { name: Box<str>, children: Vec<NodeId>, files: std::ops::Range<usize> },
+    File {
+        name: Box<str>,
+        index: usize,
+    },
+    Dir {
+        name: Box<str>,
+        children: Vec<NodeId>,
+        files: std::ops::Range<usize>,
+    },
 }
 
 impl Node {
@@ -61,7 +68,7 @@ impl Tree {
             Found::Dir(id) => match &self.nodes[id] {
                 Node::Dir { files, .. } => files.clone(),
                 Node::File { .. } => unreachable!("directory id"),
-            }
+            },
         }
     }
 
@@ -104,7 +111,10 @@ impl Tree {
 }
 
 fn not_found(components: &[&str]) -> GithubError {
-    GithubError::new(ErrorKind::NotFound, format!("/{} not found", components.join("/")))
+    GithubError::new(
+        ErrorKind::NotFound,
+        format!("/{} not found", components.join("/")),
+    )
 }
 
 enum Building {
@@ -147,7 +157,10 @@ impl TreeBuilder {
         if flat && entry.path.contains('/') {
             return skip("invalid flat name");
         }
-        if components.iter().any(|c| c.is_empty() || *c == "." || *c == ".." || c.contains('\0')) {
+        if components
+            .iter()
+            .any(|c| c.is_empty() || *c == "." || *c == ".." || c.contains('\0'))
+        {
             return skip("the name cannot be a sandbox path component");
         }
         if components.len() > MAX_DEPTH {
@@ -253,7 +266,12 @@ impl TreeBuilder {
                         .into_iter()
                         .map(|child| visit(child, &child_prefix, nodes, out, files))
                         .collect();
-                    if let Node::Dir { children, files: span, .. } = &mut out[slot] {
+                    if let Node::Dir {
+                        children,
+                        files: span,
+                        ..
+                    } = &mut out[slot]
+                    {
                         span.end = files.len();
                         *children = ids;
                     }

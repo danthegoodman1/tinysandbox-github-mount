@@ -65,7 +65,10 @@ impl BlobCache {
         failed: u64,
     ) -> GithubResult<crate::PrefetchReport> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut report = crate::PrefetchReport { failed, ..Default::default() };
+        let mut report = crate::PrefetchReport {
+            failed,
+            ..Default::default()
+        };
         for (oid, &(len, was_cached)) in targets {
             match state.entries.get(oid) {
                 None => report.remaining += 1,
@@ -84,7 +87,10 @@ impl BlobCache {
     /// larger than the whole cache is not kept.
     pub fn insert(&self, oid: Oid, data: Arc<[u8]>) -> GithubResult<()> {
         if Oid::for_blob(&data) != oid {
-            return Err(GithubError::new(ErrorKind::Integrity, format!("cache entry does not match {oid}")));
+            return Err(GithubError::new(
+                ErrorKind::Integrity,
+                format!("cache entry does not match {oid}"),
+            ));
         }
         self.insert_verified(oid, data);
         Ok(())
@@ -142,7 +148,10 @@ impl BlobCache {
 }
 
 pub(crate) fn size_error(oid: Oid) -> GithubError {
-    GithubError::new(ErrorKind::InvalidResponse, format!("conflicting sizes for blob {oid}"))
+    GithubError::new(
+        ErrorKind::InvalidResponse,
+        format!("conflicting sizes for blob {oid}"),
+    )
 }
 
 impl State {
@@ -154,7 +163,6 @@ impl State {
         self.recency.insert(entry.tick, *oid);
         Some(Arc::clone(&entry.data))
     }
-
 }
 
 // A caller holds an interest in a specific SHA. Only callers keep these
@@ -203,7 +211,11 @@ pub(crate) struct Publisher {
 impl Drop for Publisher {
     fn drop(&mut self) {
         let mut state = self.cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.loading.get(&self.oid).is_some_and(|current| current.ptr_eq(&self.interest)) {
+        if state
+            .loading
+            .get(&self.oid)
+            .is_some_and(|current| current.ptr_eq(&self.interest))
+        {
             state.loading.remove(&self.oid);
         }
     }
@@ -212,7 +224,10 @@ impl Drop for Publisher {
 impl Publisher {
     /// Retain the claim across the gap between GraphQL and REST dispatch.
     pub fn fallback(self) -> Option<Owner> {
-        Some(Owner { interest: self.interest.upgrade()?, publisher: self })
+        Some(Owner {
+            interest: self.interest.upgrade()?,
+            publisher: self,
+        })
     }
 
     pub fn finish(self, result: GithubResult<Body>) {
@@ -230,8 +245,8 @@ impl Owner {
         owners: Vec<Self>,
         work: impl FnOnce(Vec<Publisher>) -> F,
     ) -> GithubResult<T> {
-        let (interests, publishers): (Vec<_>, Vec<_>) = owners.into_iter()
-            .map(|o| (o.interest, o.publisher)).unzip();
+        let (interests, publishers): (Vec<_>, Vec<_>) =
+            owners.into_iter().map(|o| (o.interest, o.publisher)).unzip();
         let job = runtime::runtime()?.spawn(work(publishers));
         let abort = Arc::new(runtime::AbortOnDrop(job.abort_handle()));
         for interest in &interests {
@@ -252,13 +267,20 @@ impl BlobCache {
         }
         let (sender, result) = watch::channel(None);
         let interest = Arc::new(Interest {
-            source: Arc::downgrade(source), result, task: Mutex::new(None),
+            source: Arc::downgrade(source),
+            result,
+            task: Mutex::new(None),
         });
         let weak = Arc::downgrade(&interest);
         state.loading.insert(oid, weak.clone());
         Claim::Owner(Owner {
             interest,
-            publisher: Publisher { cache: self.clone(), oid, interest: weak, sender },
+            publisher: Publisher {
+                cache: self.clone(),
+                oid,
+                interest: weak,
+                sender,
+            },
         })
     }
 }
@@ -285,7 +307,9 @@ impl DiskCache {
         disk_job(move || {
             let data = fs::read(path).ok()?;
             (Oid::for_blob(&data) == oid).then_some(data)
-        }).await.flatten()
+        })
+        .await
+        .flatten()
     }
 
     /// Stores a verified body; failures only cost a later refetch.
@@ -319,7 +343,9 @@ async fn disk_job<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         run()
-    }).await.ok()
+    })
+    .await
+    .ok()
 }
 
 #[cfg(test)]
@@ -351,7 +377,10 @@ mod tests {
             held.push((release, job));
         }
         // Both network threads would be occupied if disk_job ran inline.
-        tokio::time::timeout(timeout, runtime.spawn(async {})).await.unwrap().unwrap();
+        tokio::time::timeout(timeout, runtime.spawn(async {}))
+            .await
+            .unwrap()
+            .unwrap();
         for (release, job) in held {
             release.send(()).unwrap();
             job.await.unwrap().unwrap();

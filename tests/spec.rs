@@ -171,10 +171,12 @@ fn run(runtime: &tokio::runtime::Runtime, scenario: &Value) -> Result<(), String
                 runtime
                     .block_on(vfs.repo().prefetch(prefetch))
                     .map_err(VfsError::from)
-                    .map(|report| serde_json::json!({
-                        "files": report.files, "bytes": report.bytes,
-                        "failed": report.failed, "remaining": report.remaining,
-                    }))
+                    .map(|report| {
+                        serde_json::json!({
+                            "files": report.files, "bytes": report.bytes,
+                            "failed": report.failed, "remaining": report.remaining,
+                        })
+                    })
             }
             "requests" => {
                 for (kind, expected) in step["expect"].as_object().expect("expect") {

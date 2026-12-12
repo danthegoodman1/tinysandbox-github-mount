@@ -24,7 +24,9 @@ pub(crate) fn runtime() -> GithubResult<&'static tokio::runtime::Runtime> {
 pub(crate) struct AbortOnDrop(pub tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {
-    fn drop(&mut self) { self.0.abort(); }
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 pub(crate) fn join_error(err: tokio::task::JoinError) -> GithubError {

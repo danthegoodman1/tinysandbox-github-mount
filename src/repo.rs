@@ -165,8 +165,14 @@ impl GithubRepo {
         let repo = self.clone();
         runtime::spawn(async move {
             let file = &mounted.tree.files()[index];
-            Ok(repo.inner.client.content(&mounted.commit, file, None).await?.into())
-        }).await
+            Ok(repo
+                .inner
+                .client
+                .content(&mounted.commit, file, None)
+                .await?
+                .into())
+        })
+        .await
     }
 
     /// Loads files ahead of reads so later reads answer from memory.
@@ -241,21 +247,30 @@ impl GithubRepo {
         let mut jobs = JoinSet::new();
         loop {
             while jobs.len() < self.inner.config.concurrency {
-                let Some((treeish, prefix)) = pending.pop_front() else { break };
+                let Some((treeish, prefix)) = pending.pop_front() else {
+                    break;
+                };
                 let this = self.clone();
                 jobs.spawn(async move {
                     let result = this.list_one(&treeish).await;
                     (prefix, result)
                 });
             }
-            let Some(joined) = jobs.join_next().await else { break };
-            let (prefix, result) = joined.map_err(|e| GithubError::new(
-                ErrorKind::Transport, format!("listing task failed: {e}")))?;
+            let Some(joined) = jobs.join_next().await else {
+                break;
+            };
+            let (prefix, result) = joined
+                .map_err(|e| GithubError::new(ErrorKind::Transport, format!("listing task failed: {e}")))?;
             let (mut entries, flat) = result.map_err(|e| {
-                if prefix.is_empty() { e }
-                else { GithubError::new(ErrorKind::InvalidResponse, e.to_string()) }
+                if prefix.is_empty() {
+                    e
+                } else {
+                    GithubError::new(ErrorKind::InvalidResponse, e.to_string())
+                }
             })?;
-            if flat { entries.sort_by(|a, b| a.path.cmp(&b.path)); }
+            if flat {
+                entries.sort_by(|a, b| a.path.cmp(&b.path));
+            }
             for entry in entries {
                 if builder.add(&self.inner.config, &prefix, &entry, flat) && flat {
                     pending.push_back((entry.sha.to_hex(), format!("{prefix}{}/", entry.path)));
@@ -309,7 +324,13 @@ impl GithubRepo {
         }
     }
 
-    async fn load_owned(&self, mounted: &Arc<Mounted>, index: usize, owner: Owner, demand: bool) -> GithubResult<Arc<[u8]>> {
+    async fn load_owned(
+        &self,
+        mounted: &Arc<Mounted>,
+        index: usize,
+        owner: Owner,
+        demand: bool,
+    ) -> GithubResult<Arc<[u8]>> {
         let config = &self.inner.config;
         let files = mounted.tree.files();
         let requested = &files[index];
@@ -319,12 +340,18 @@ impl GithubRepo {
         if batch {
             let mut total = requested.len;
             for (next, file) in files.iter().enumerate().skip(index + 1) {
-                if indices.len() > config.readahead_files { break; }
+                if indices.len() > config.readahead_files {
+                    break;
+                }
                 if file.len == 0 || file.len > config.large_file_bytes || !self.batchable(file) {
                     continue;
                 }
-                let Claim::Owner(extra) = self.cache().claim(file.oid, config) else { continue };
-                if file.len > config.readahead_bytes.saturating_sub(total) { break; }
+                let Claim::Owner(extra) = self.cache().claim(file.oid, config) else {
+                    continue;
+                };
+                if file.len > config.readahead_bytes.saturating_sub(total) {
+                    break;
+                }
                 total += file.len;
                 owners.push(extra);
                 indices.push(next);
@@ -351,12 +378,14 @@ impl GithubRepo {
                         }
                     }
                     let oids: Vec<_> = std::iter::once(file.oid)
-                        .chain(extras.iter().map(|(_, p)| p.oid)).collect();
+                        .chain(extras.iter().map(|(_, p)| p.oid))
+                        .collect();
                     if let Ok(results) = this.inner.client.graphql_blobs(&oids).await {
                         let mut results = results.into_iter();
                         let first = results.next().expect("requested result");
                         for ((next, extra), reply) in extras.into_iter().zip(results) {
-                            if let Some(data) = this.accept_graphql(&mounted.tree.files()[next], reply).await {
+                            if let Some(data) = this.accept_graphql(&mounted.tree.files()[next], reply).await
+                            {
                                 extra.finish(Ok(data));
                             }
                         }
@@ -371,14 +400,21 @@ impl GithubRepo {
             };
             main.finish(result.clone());
             result
-        }).await?
+        })
+        .await?
     }
 
     async fn accept_graphql(&self, file: &FileInfo, result: GraphqlBlob) -> Option<Arc<[u8]>> {
         match result {
-            GraphqlBlob::Text(bytes) if bytes.len() as u64 == file.len => Some(self.store(file.oid, bytes).await),
+            GraphqlBlob::Text(bytes) if bytes.len() as u64 == file.len => {
+                Some(self.store(file.oid, bytes).await)
+            }
             GraphqlBlob::Text(_) | GraphqlBlob::Ineligible => {
-                self.inner.unbatchable.lock().unwrap_or_else(PoisonError::into_inner).insert(file.oid);
+                self.inner
+                    .unbatchable
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(file.oid);
                 None
             }
             GraphqlBlob::Missing => None,
@@ -391,8 +427,16 @@ impl GithubRepo {
     }
 
     #[cfg(feature = "tinysandbox")]
-    pub(crate) async fn fetch_range(&self, mounted: &Mounted, index: usize, range: crate::client::Range) -> GithubResult<Vec<u8>> {
-        self.inner.client.content(&mounted.commit, &mounted.tree.files()[index], Some(range)).await
+    pub(crate) async fn fetch_range(
+        &self,
+        mounted: &Mounted,
+        index: usize,
+        range: crate::client::Range,
+    ) -> GithubResult<Vec<u8>> {
+        self.inner
+            .client
+            .content(&mounted.commit, &mounted.tree.files()[index], Some(range))
+            .await
     }
 
     async fn prefetch_inner(&self, options: PrefetchOptions) -> GithubResult<PrefetchReport> {
@@ -400,7 +444,10 @@ impl GithubRepo {
         let config = &self.inner.config;
         let range = mounted.tree.file_range(mounted.lookup(&options.path)?);
         let files = mounted.tree.files();
-        let max = options.max_file_bytes.unwrap_or(config.batch_max_file_bytes).min(config.large_file_bytes);
+        let max = options
+            .max_file_bytes
+            .unwrap_or(config.batch_max_file_bytes)
+            .min(config.large_file_bytes);
         let mut targets = HashMap::new();
         let mut singles = Vec::new();
         let mut batches = Vec::new();
@@ -421,47 +468,71 @@ impl GithubRepo {
             }
             let cached = self.cache().contains(&file.oid);
             targets.insert(file.oid, (file.len, cached));
-            if cached { continue; }
+            if cached {
+                continue;
+            }
             if !self.batchable(file) {
                 singles.push(index);
                 continue;
             }
-            if !batch.is_empty() && (batch.len() >= config.graphql_batch_files
-                || file.len > config.graphql_batch_bytes.saturating_sub(total)) {
+            if !batch.is_empty()
+                && (batch.len() >= config.graphql_batch_files
+                    || file.len > config.graphql_batch_bytes.saturating_sub(total))
+            {
                 batches.push(std::mem::take(&mut batch));
                 total = 0;
             }
             batch.push(index);
             total += file.len;
         }
-        if !batch.is_empty() { batches.push(batch); }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
 
         // Drain our own fallback work before joining another prefetch. Two
         // overlapping prefetches must never wait for one another's batches.
         let mut fallback = Vec::new();
         let mut waiting = Vec::new();
         let mut failed = 0;
-        run_limited(batches, config.concurrency.min(2), |batch| {
-            let repo = self.clone();
-            let mounted = mounted.clone();
-            async move { repo.prefetch_batch(&mounted, batch).await }
-        }, |(misses, waits)| {
-            fallback.extend(misses);
-            waiting.extend(waits);
-        }).await?;
+        run_limited(
+            batches,
+            config.concurrency.min(2),
+            |batch| {
+                let repo = self.clone();
+                let mounted = mounted.clone();
+                async move { repo.prefetch_batch(&mounted, batch).await }
+            },
+            |(misses, waits)| {
+                fallback.extend(misses);
+                waiting.extend(waits);
+            },
+        )
+        .await?;
 
         fallback.sort_unstable_by_key(|(index, _)| *index);
-        run_limited(fallback, config.concurrency, |(index, owner)| {
-            let repo = self.clone();
-            let mounted = mounted.clone();
-            async move { Ok(repo.load_owned(&mounted, index, owner, false).await.is_err()) }
-        }, |error| failed += u64::from(error)).await?;
+        run_limited(
+            fallback,
+            config.concurrency,
+            |(index, owner)| {
+                let repo = self.clone();
+                let mounted = mounted.clone();
+                async move { Ok(repo.load_owned(&mounted, index, owner, false).await.is_err()) }
+            },
+            |error| failed += u64::from(error),
+        )
+        .await?;
 
-        run_limited(singles, config.concurrency, |index| {
-            let repo = self.clone();
-            let mounted = mounted.clone();
-            async move { Ok(repo.load_one(&mounted, index, false).await.is_err()) }
-        }, |error| failed += u64::from(error)).await?;
+        run_limited(
+            singles,
+            config.concurrency,
+            |index| {
+                let repo = self.clone();
+                let mounted = mounted.clone();
+                async move { Ok(repo.load_one(&mounted, index, false).await.is_err()) }
+            },
+            |error| failed += u64::from(error),
+        )
+        .await?;
         for (index, waiter) in waiting {
             let result = match waiter.wait(config).await {
                 Some(result) => result,
@@ -470,11 +541,16 @@ impl GithubRepo {
             failed += u64::from(result.is_err());
         }
 
-        self.cache().prefetch_report(&targets, failed).inspect_err(|error| config.report(error))
+        self.cache()
+            .prefetch_report(&targets, failed)
+            .inspect_err(|error| config.report(error))
     }
 
-    async fn prefetch_batch(&self, mounted: &Arc<Mounted>, batch: Vec<usize>)
-        -> GithubResult<(Vec<(usize, Owner)>, Vec<(usize, Waiter)>)> {
+    async fn prefetch_batch(
+        &self,
+        mounted: &Arc<Mounted>,
+        batch: Vec<usize>,
+    ) -> GithubResult<(Vec<(usize, Owner)>, Vec<(usize, Waiter)>)> {
         let mut owners = Vec::new();
         let mut indices = Vec::new();
         let mut waiting = Vec::new();
@@ -489,7 +565,9 @@ impl GithubRepo {
                 }
             }
         }
-        if owners.is_empty() { return Ok((vec![], waiting)); }
+        if owners.is_empty() {
+            return Ok((vec![], waiting));
+        }
         let this = self.clone();
         let mounted = mounted.clone();
         let missed = Owner::run(owners, move |publishers| async move {
@@ -501,9 +579,17 @@ impl GithubRepo {
                     members.push((index, publisher));
                 }
             }
-            if members.is_empty() { return Vec::new(); }
+            if members.is_empty() {
+                return Vec::new();
+            }
             let oids: Vec<_> = members.iter().map(|(_, p)| p.oid).collect();
-            let mut results = this.inner.client.graphql_blobs(&oids).await.unwrap_or_default().into_iter();
+            let mut results = this
+                .inner
+                .client
+                .graphql_blobs(&oids)
+                .await
+                .unwrap_or_default()
+                .into_iter();
             let mut missed = Vec::new();
             for (index, publisher) in members {
                 let reply = results.next().unwrap_or(GraphqlBlob::Missing);
@@ -514,7 +600,8 @@ impl GithubRepo {
                 }
             }
             missed
-        }).await?;
+        })
+        .await?;
         Ok((missed, waiting))
     }
 
@@ -542,7 +629,9 @@ impl GithubRepo {
     async fn load_from_disk(&self, file: &FileInfo) -> Option<Arc<[u8]>> {
         let disk = self.inner.disk.as_ref()?;
         let data: Arc<[u8]> = disk.get(file.oid).await?.into();
-        if data.len() as u64 != file.len { return None; }
+        if data.len() as u64 != file.len {
+            return None;
+        }
         self.cache().insert_verified(file.oid, data.clone());
         Some(data)
     }
@@ -592,7 +681,10 @@ impl Mounted {
 
     pub fn readdir(&self, path: &str) -> GithubResult<Vec<Entry>> {
         let Found::Dir(dir) = self.lookup(path)? else {
-            return Err(GithubError::new(ErrorKind::NotADirectory, format!("{path} is a file")));
+            return Err(GithubError::new(
+                ErrorKind::NotADirectory,
+                format!("{path} is a file"),
+            ));
         };
         Ok(self
             .tree
@@ -621,7 +713,10 @@ impl Mounted {
     pub fn file_index(&self, path: &str) -> GithubResult<usize> {
         match self.lookup(path)? {
             Found::File(index) => Ok(index),
-            Found::Dir(_) => Err(GithubError::new(ErrorKind::IsADirectory, format!("{path} is a directory"))),
+            Found::Dir(_) => Err(GithubError::new(
+                ErrorKind::IsADirectory,
+                format!("{path} is a directory"),
+            )),
         }
     }
 }
@@ -661,10 +756,18 @@ mod tests {
         let repo = GithubRepo::builder("fixture", "basic").build_repo().unwrap();
         let mut tree = TreeBuilder::new();
         for path in ["z", "src/sub/file", "src/main", "a"] {
-            tree.add(&repo.inner.config, "", &TreeEntry {
-                path: path.into(), mode: "100644".into(), kind: "blob".into(),
-                sha: Oid::for_blob(b"x"), size: Some(1),
-            }, false);
+            tree.add(
+                &repo.inner.config,
+                "",
+                &TreeEntry {
+                    path: path.into(),
+                    mode: "100644".into(),
+                    kind: "blob".into(),
+                    sha: Oid::for_blob(b"x"),
+                    size: Some(1),
+                },
+                false,
+            );
         }
         let tree = tree.finish();
         let selected = |path: &[&str]| tree.file_range(tree.lookup(path).unwrap());
@@ -679,14 +782,19 @@ mod tests {
         for limit in [1, 8] {
             let started = AtomicUsize::new(0);
             let release = Arc::new(Semaphore::new(0));
-            let jobs = run_limited((0..50_000).collect(), limit, |_| {
-                started.fetch_add(1, Ordering::Relaxed);
-                let release = release.clone();
-                async move {
-                    let _permit = release.acquire().await.unwrap();
-                    Ok(())
-                }
-            }, |_| {});
+            let jobs = run_limited(
+                (0..50_000).collect(),
+                limit,
+                |_| {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    let release = release.clone();
+                    async move {
+                        let _permit = release.acquire().await.unwrap();
+                        Ok(())
+                    }
+                },
+                |_| {},
+            );
             tokio::pin!(jobs);
             tokio::select! {
                 biased;
