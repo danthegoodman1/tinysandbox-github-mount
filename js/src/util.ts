@@ -67,34 +67,12 @@ export function isPromiseLike<T>(value: T | PromiseLike<T>): value is PromiseLik
   return typeof (value as { then?: unknown } | null)?.then === "function";
 }
 
-/** Bounds how many tasks run at once. Waiting tasks start in arrival order. */
-export class Semaphore {
-  #available: number;
-  readonly #waiting: Array<() => void> = [];
-
-  constructor(limit: number) {
-    this.#available = limit;
-  }
-
-  async run<T>(task: () => Promise<T>): Promise<T> {
-    if (this.#available > 0) this.#available--;
-    else await new Promise<void>((resolve) => this.#waiting.push(resolve));
-    try {
-      return await task();
-    } finally {
-      const next = this.#waiting.shift();
-      if (next) next();
-      else this.#available++;
-    }
-  }
-}
-
 /** Runs `task` over `items` with at most `limit` in flight; rejects with the first failure after all settle. */
 export async function forEachLimited<T>(items: readonly T[], limit: number, task: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
   let firstError: { error: unknown } | undefined;
   const worker = async () => {
-    while (next < items.length) {
+    while (!firstError && next < items.length) {
       const item = items[next++]!;
       try {
         await task(item);

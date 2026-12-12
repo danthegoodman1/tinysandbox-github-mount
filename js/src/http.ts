@@ -1,6 +1,6 @@
 import { GithubVfsError } from "./errors.js";
 import type { ResolvedOptions } from "./options.js";
-import { sleep } from "./util.js";
+import { gitBlobSha, sleep } from "./util.js";
 
 export type RequestKind = "resolve" | "tree" | "blob" | "raw" | "graphql";
 
@@ -15,6 +15,7 @@ export interface HttpRequest {
 
 export interface HttpResult {
   status: number;
+  type: ResponseType;
   headers: Headers;
   bytes: Uint8Array;
 }
@@ -36,8 +37,8 @@ function requestedDelay(headers: Headers): number | undefined {
     if (Number.isFinite(date)) return Math.max(0, date - Date.now());
   }
   if (headers.get("x-ratelimit-remaining") === "0") {
-    const reset = Number(headers.get("x-ratelimit-reset"));
-    if (Number.isFinite(reset)) return Math.max(0, reset * 1000 - Date.now());
+    const reset = headers.get("x-ratelimit-reset");
+    if (reset && /^\d+$/.test(reset)) return Math.max(0, Number(reset) * 1000 - Date.now());
   }
   return undefined;
 }
@@ -69,6 +70,33 @@ export class HttpClient {
     return token;
   }
 
+  /** Validate the HTTP span before installing a window. A 200 is always a whole blob. */
+  async content(request: HttpRequest, file: { sha: string; len: number }, range?: [number, number]): Promise<Uint8Array> {
+    const { status, headers, bytes, type } = await this.send(request);
+    const invalid = (reason: string): never => {
+      const error = new GithubVfsError("EIO", `blob ${file.sha}: ${reason}`, { status });
+      this.#report(error);
+      throw error;
+    };
+    if (status === 206 && range) {
+      const [start, end] = range;
+      const header = headers.get("content-range");
+      const match = header?.match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/i);
+      // Browser CORS filtering can hide a valid Content-Range.
+      const hidden = header === null && type === "cors";
+      const matches = match && Number(match[1]) === start && Number(match[2]) === end - 1
+        && (match[3] === "*" || Number(match[3]) === file.len);
+      if (bytes.length !== end - start || (!hidden && !matches)) {
+        invalid("inconsistent partial response");
+      }
+      if (start !== 0 || end !== file.len) return bytes;
+    } else if (status !== 200) {
+      invalid(`unexpected HTTP ${status}`);
+    }
+    if (bytes.length !== file.len || (await gitBlobSha(bytes)) !== file.sha) invalid("failed integrity check");
+    return range && bytes.length !== range[1] - range[0] ? bytes.slice(...range) : bytes;
+  }
+
   async send(request: HttpRequest): Promise<HttpResult> {
     try {
       return await this.#send(request);
@@ -97,11 +125,15 @@ export class HttpClient {
 
     for (let attempt = 0; ; attempt++) {
       let response: Response;
+      let bytes: Uint8Array;
       try {
         const init: RequestInit = { method, headers };
         if (request.body !== undefined) init.body = request.body;
         if (request.signal !== undefined) init.signal = request.signal;
+        request.signal?.throwIfAborted();
         response = await options.fetch(request.url, init);
+        bytes = new Uint8Array(await response.arrayBuffer());
+        request.signal?.throwIfAborted();
       } catch (error) {
         if (request.signal?.aborted) throw new GithubVfsError("EIO", `${label}: aborted`, { cause: error });
         if (attempt >= options.maxRetries) {
@@ -111,9 +143,8 @@ export class HttpClient {
         continue;
       }
 
-      const bytes = new Uint8Array(await response.arrayBuffer());
       if (response.status >= 200 && response.status < 300) {
-        return { status: response.status, headers: response.headers, bytes };
+        return { status: response.status, type: response.type, headers: response.headers, bytes };
       }
 
       const body = decoder.decode(bytes);

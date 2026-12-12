@@ -49,7 +49,8 @@ await sandbox.exec("grep -rn TODO /repo");
 `@tinysandbox/js-runtime` (portable QuickJS):
 
 ```ts
-await mount.prefetch({ path: "/lib" });
+const { remaining } = await mount.prefetch({ path: "/lib" });
+if (remaining) throw new Error("Some dependencies are missing from memory");
 const result = await engine.runFile("/index.js", { vfs: mount.runtimeVfs() });
 ```
 
@@ -68,11 +69,20 @@ with `EAGAIN` when a method returns a promise; `fs.promises` waits for it.
 Call `prefetch` before a run to cache the files those calls will touch:
 
 ```ts
-const { files, bytes, failed } = await mount.prefetch({ path: "/src", maxFileBytes: 256 * 1024 });
+const { files, bytes, failed, remaining } = await mount.prefetch({ path: "/src", maxFileBytes: 256 * 1024 });
+if (remaining) throw new Error(`${remaining} blobs missing from memory (${failed} failed to load)`);
 ```
 
-A file that fails to load counts in `failed` and reaches `onError`; the
-prefetch itself rejects only when its `signal` aborts.
+Use `remaining === 0` to check readiness for synchronous reads. The report
+counts unique eligible SHAs. `files` and `bytes` now count newly resident
+blobs at completion. `failed` counts load errors. `remaining` counts all
+missing blobs, including those evicted or too large for the cache. The
+report is a snapshot. Later reads can evict entries. Files above the size
+limit are excluded, and empty files are always ready.
+
+A prefetch joins in-progress reads, including loads through other mounts
+sharing the cache. Aborting a caller detaches it from shared work. The
+transfer stops when its last caller leaves.
 
 ## Requests
 
@@ -103,6 +113,10 @@ const cache = new BlobCache({ maxBytes: 512 * 1024 * 1024 });
 const a = await GithubMount.open({ owner, repo, ref: "main", cache });
 const b = await GithubMount.open({ owner, repo, ref: "v2", cache });
 ```
+
+To seed the cache, use `await cache.set(sha, bytes)`. This operation now
+verifies the Git blob SHA asynchronously and rejects mismatches with `EIO`.
+Public reads return a copy. Store callbacks receive their own copies, too.
 
 A `blobStore` adds a persistent layer, such as the Cache API, KV, or
 IndexedDB. The mount reads it on a memory miss, before the network, and writes

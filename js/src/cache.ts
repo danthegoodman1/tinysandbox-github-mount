@@ -1,3 +1,6 @@
+import { GithubVfsError } from "./errors.js";
+import { gitBlobSha } from "./util.js";
+
 export interface BlobCacheOptions {
   /** Byte budget for cached blob bodies. Default 256 MiB. */
   maxBytes?: number;
@@ -9,13 +12,65 @@ export interface BlobCacheOptions {
  */
 export class BlobCache {
   readonly maxBytes: number;
-  readonly #entries = new Map<string, Uint8Array>();
-  #bytes = 0;
-
   constructor(options: BlobCacheOptions = {}) {
     const maxBytes = options.maxBytes ?? 256 * 1024 * 1024;
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("maxBytes must be a non-negative safe integer");
     this.maxBytes = maxBytes;
+    states.set(this, new CacheState(maxBytes));
+  }
+
+  get bytes(): number { return cacheState(this).bytes; }
+  get size(): number { return cacheState(this).size; }
+  has(sha: string): boolean { return cacheState(this).has(sha); }
+  delete(sha: string): boolean { return cacheState(this).delete(sha); }
+  clear(): void { cacheState(this).clear(); }
+
+  /** Returns a private copy so callers cannot change verified data. */
+  get(sha: string): Uint8Array | undefined {
+    return cacheState(this).get(sha)?.slice();
+  }
+
+  /** Seeds a verified entry. Oversized bodies are not retained. */
+  async set(sha: string, bytes: Uint8Array): Promise<void> {
+    const owned = new Uint8Array(bytes);
+    if (await gitBlobSha(owned) !== sha) throw new GithubVfsError("EIO", `cache entry does not match ${sha}`);
+    cacheState(this).set(sha, owned);
+  }
+}
+
+// Only package internals may borrow or publish a verified array without copying.
+const states = new WeakMap<BlobCache, CacheState>();
+export function cacheState(cache: BlobCache): CacheState {
+  return states.get(cache)!;
+}
+
+class CacheState {
+  constructor(readonly maxBytes: number) {}
+  readonly #entries = new Map<string, Uint8Array>();
+  #bytes = 0;
+
+  readonly #pending = new Map<string, PendingLoad>();
+
+  lengthOf(sha: string): number | undefined {
+    return this.#entries.get(sha)?.length;
+  }
+
+  loading(sha: string): boolean {
+    return this.#pending.has(sha);
+  }
+
+  claim(sha: string, source: object, group: LoadGroup): Claim {
+    const bytes = this.get(sha);
+    if (bytes) return { kind: "hit", bytes };
+    const previous = this.#pending.get(sha);
+    if (previous && !previous.group.signal.aborted) return { kind: "wait", load: previous };
+    const load = new PendingLoad(group, source, (data) => {
+      if (this.#pending.get(sha) !== load) return;
+      this.#pending.delete(sha);
+      if (data) this.set(sha, data);
+    });
+    this.#pending.set(sha, load);
+    return { kind: "owner", load };
   }
 
   /** Total bytes held. */
@@ -72,43 +127,70 @@ export class BlobCache {
   }
 }
 
-/**
- * In-flight loads per cache, shared by every mount on that cache. A load
- * resolves to the body, or to `undefined` when a batch ended without it.
- */
-const inflight = new WeakMap<BlobCache, Map<string, Promise<Uint8Array | undefined>>>();
+// A group covers one HTTP request and all its aliases. Only the last
+// cancelling caller may abort work shared with another reader.
+export class LoadGroup {
+  readonly #controller = new AbortController();
+  #users = 0;
 
-export interface PendingLoad {
-  resolve(bytes: Uint8Array | undefined): void;
-  reject(error: unknown): void;
+  get signal(): AbortSignal { return this.#controller.signal; }
+
+  async join<T>(caller: AbortSignal | undefined, start: () => Promise<T>): Promise<T> {
+    caller?.throwIfAborted();
+    this.#users++;
+    let abort: (() => void) | undefined;
+    try {
+      if (!caller) return await start();
+      const stopped = new Promise<never>((_, reject) => {
+        abort = () => reject(caller.reason);
+        caller.addEventListener("abort", abort, { once: true });
+      });
+      return await Promise.race([start(), stopped]);
+    } finally {
+      if (abort) caller!.removeEventListener("abort", abort);
+      if (--this.#users === 0 && caller?.aborted) this.#controller.abort();
+    }
+  }
 }
 
-export function loadingOf(cache: BlobCache, sha: string): Promise<Uint8Array | undefined> | undefined {
-  return inflight.get(cache)?.get(sha);
-}
+export type Claim =
+  | { kind: "hit"; bytes: Uint8Array }
+  | { kind: "wait"; load: PendingLoad }
+  | { kind: "owner"; load: PendingLoad };
 
-/** Registers a load of `sha`; the caller must settle it. */
-export function beginLoad(cache: BlobCache, sha: string): PendingLoad {
-  let loads = inflight.get(cache);
-  if (!loads) inflight.set(cache, (loads = new Map()));
-  let settle!: PendingLoad;
-  const promise = new Promise<Uint8Array | undefined>((resolve, reject) => {
-    settle = { resolve, reject };
-  });
-  // Waiters observe failures; the registry itself must never raise an unhandled rejection.
-  promise.catch(() => {});
-  loads.set(sha, promise);
-  const finish = () => {
-    if (loads.get(sha) === promise) loads.delete(sha);
-  };
-  return {
-    resolve(bytes) {
-      finish();
-      settle.resolve(bytes);
-    },
-    reject(error) {
-      finish();
-      settle.reject(error);
-    },
-  };
+export class PendingLoad {
+  readonly #result: Promise<Uint8Array | undefined>;
+  #resolve!: (bytes?: Uint8Array) => void;
+  #reject!: (error: unknown) => void;
+
+  constructor(
+    readonly group: LoadGroup,
+    readonly source: object,
+    readonly release: (bytes?: Uint8Array) => void,
+  ) {
+    this.#result = new Promise((resolve, reject) => {
+      this.#resolve = resolve;
+      this.#reject = reject;
+    });
+    this.#result.catch(() => {}); // There may be no subscribers.
+  }
+
+  async wait(source: object, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+    try {
+      return await this.group.join(signal, () => this.#result);
+    } catch (error) {
+      if (signal?.aborted || this.source === source) throw error;
+      return undefined; // Another mount may succeed through a different source.
+    }
+  }
+
+  resolve(bytes?: Uint8Array): void {
+    this.release(bytes);
+    this.#resolve(bytes);
+  }
+
+  reject(error: unknown): void {
+    this.release();
+    this.#reject(error);
+  }
 }

@@ -77,6 +77,8 @@ A blob counts as fetched only when `text` is non-null, `isBinary` and
    list each child tree by SHA with `?recursive=1`, applying this step again
    to any child that truncates. Children are listed in readdir order, at most
    `concurrency` at a time; counts do not depend on concurrency.
+   A truncated non-recursive listing, invalid object ID or missing blob size
+   fails the mount with `EIO`. Stop scheduling siblings on failure.
 3. **Index.** Map entries by mode:
 
    | Mode | Entry |
@@ -122,11 +124,15 @@ Mount failures map to errno:
 **Mount order** is a depth-first pre-order walk that visits each directory's
 children in readdir order. Readahead and prefetch use it.
 
-- A file of `len` 0 never issues a request.
+- A file of `len` 0 must have the empty Git blob SHA and never issues a request.
+  A conflicting size for the same SHA in a cache hit or prefetch selection is
+  invalid metadata and fails the operation with `EIO`.
 - **Small file** (`len <= largeFileBytes`): the first read loads the whole blob
   into the shared cache, keyed by SHA. Concurrent loads of one SHA share one
-  request. Every loaded body is checked against its blob SHA; a mismatch is
-  `EIO` and is not retried.
+  request across mounts using the same cache. A failed load on another
+  mount lets the waiter try its own source. Cancellation detaches a caller,
+  and the last caller leaving cancels the transfer. Check each complete
+  body against the tree size and Git SHA. A mismatch is `EIO`.
   - **With a token and `graphql`,** a blob is *batchable* when its `len` is
     at most `batchMaxFileBytes` and no earlier batch returned it as binary,
     truncated, or with text that fails its hash. Loading a batchable blob sends one GraphQL batch: the requested
@@ -135,8 +141,9 @@ children in readdir order. Readahead and prefetch use it.
     batchable. The scan stops after `readaheadFiles` files join or at the
     first file that would push the batch's total `len` past `readaheadBytes`.
     A requested blob the batch did not fetch, or a failed GraphQL request,
-    falls back to a single `blob` request. Fetched readahead blobs enter the
-    cache.
+    falls back to a single `blob` request. Check the persistent cache for
+    neighbors before sending aliases. Admit the requested blob last so
+    speculative reads cannot evict it immediately.
   - **Otherwise,** one `blob` request with a token or when `rawBaseUrl` is
     `null`; one `raw` request when anonymous.
 - **Large file** (`len > largeFileBytes`): each handle keeps one window of
@@ -144,22 +151,35 @@ children in readdir order. Readahead and prefetch use it.
   offset. Its size is `rangeChunkBytes`, or double the previous window's size
   (capped at 8 × `rangeChunkBytes`) when the read starts exactly where the
   previous window ended. Ranges are clipped to the file. They use the same
-  endpoint choice as whole blobs (never GraphQL). A range response of the
-  wrong length is `EIO`; ranges are not hash-checked.
+  endpoint choice as whole blobs (never GraphQL). A 206 must match the requested length,
+  offset and inclusive end in `Content-Range`. The total must match the tree
+  size or be `*`. Only a CORS-filtered response can omit that header.
+  Partial spans cannot be hash-checked. A 200 must be the complete file and
+  pass size and Git SHA checks before slicing. A mismatch is `EIO`.
 - **Prefetch** (`path` default `/`, `maxFileBytes` default
   `batchMaxFileBytes`, capped at `largeFileBytes`) loads every uncached file
   under `path`, in mount order, of non-zero `len` up to `maxFileBytes`. With
   GraphQL, batchable files go in consecutive batches of at most
   `graphqlBatchFiles` and `graphqlBatchBytes` total `len` (a batch always
   holds at least one file); other files, and blobs a batch did not fetch, fall
-  back to single requests after the batches. Without GraphQL,
-  each file is one request. The report counts files newly cached, their
-  bytes, and files that failed to load; a failure goes to the error hook
-  instead of failing the prefetch.
+  back to single requests after the batches. Deduplicate by SHA before
+  batching and join pending work. Keep ownership through REST fallback.
+  At most `min(2, concurrency)` GraphQL batches or `concurrency` singles
+  run at once per prefetch. Without GraphQL each missing SHA costs one
+  request.
+  - Count each eligible SHA once. `files` and `bytes` include only blobs
+    absent at the start and resident in memory at completion.
+  - `failed` counts load failures. A failed load reaches the error hook
+    without rejecting the prefetch. `remaining` counts every eligible SHA
+    absent at completion, including evictions and capacity misses.
+  - `remaining === 0` means synchronous reads of the selected files are
+    ready until eviction. Aborting a prefetch rejects even for an empty
+    selection.
 
 ## Retries
 
-A response is retryable when it is a transport failure, `500`, `502`, `503`,
+A transport failure, including an interrupted response body, is retryable.
+Retryable HTTP responses include `500`, `502`, `503`,
 `504`, `429`, or a `403` that is a rate limit (`x-ratelimit-remaining: 0`, a
 `retry-after` header, or a body mentioning `rate limit`).
 
@@ -196,6 +216,7 @@ Each test suite serves the fixtures through an in-process fake transport.
   `fake.graphqlTextLimit` bytes (default 512,000) at a character boundary.
 - `fake.private: true`: requests without `Authorization` return `404`.
   `fake.token`: an `Authorization` header with any other token returns `401`.
+- `fake.childTreeStatus` returns that status for child listings by SHA.
 - `fake.faults`: a list of `{ kind, status, times, headers?, body? }`. A
   request takes the first fault of its kind with `times` left, decrements it,
   and receives that response instead. Every request, faulted or not, counts
@@ -222,7 +243,7 @@ Each test suite serves the fixtures through an in-process fake transport.
   set.
 - The runner opens the mount eagerly (`GithubVfs::connect`,
   `GithubMount.open`). `open.error` expects that to fail; steps run only when
-  it succeeds.
+  it succeeds. `open.requests` can assert request counts on failure.
 
 Steps (`error` expects that errno instead of `expect`):
 
@@ -234,7 +255,7 @@ Steps (`error` expects that errno instead of `expect`):
 | `{ "op": "readAt", "path", "offset", "length", "expect" }` | open, read from `offset` until `length` bytes or end of file, close |
 | `{ "op": "open", "path", "mode" }` | open with the given flags (missing flags are false), then close |
 | `{ "op": "mkdir" \| "rmdir" \| "unlink", "path" }`, `{ "op": "rename", "from", "to" }` | mutations |
-| `{ "op": "prefetch", "options"?, "expect": { "files", "bytes", "failed" } }` | prefetch report |
+| `{ "op": "prefetch", "options"?, "expect": { "files", "bytes", "failed", "remaining" } }` | prefetch report |
 | `{ "op": "requests", "expect": { "<kind>": n } }` | cumulative request counts for the listed kinds |
 
 Read expectations hold one of `utf8`, `base64`, or `gitBlob` (the Git blob

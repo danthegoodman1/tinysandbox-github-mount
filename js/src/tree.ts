@@ -52,19 +52,20 @@ export class TreeIndex {
     this.#report = report;
   }
 
-  #skip(path: string, reason: string): void {
+  #skip(path: string, reason: string): false {
     this.#report(new GithubVfsError("EINVAL", `skipped tree entry ${JSON.stringify(path)}: ${reason}`));
+    return false;
   }
 
-  /** Adds a listing entry at `components` below the mount root. */
-  add(components: string[], entry: TreeEntry): void {
+  /** Adds a validated listing entry and returns whether to descend into it. */
+  add(components: string[], entry: TreeEntry): boolean {
     const path = components.join("/");
     if (!components.every(validName)) return this.#skip(path, "invalid name");
     if (components.length > MAX_PATH_DEPTH) return this.#skip(path, `deeper than ${MAX_PATH_DEPTH} components`);
 
     let kind: "file" | "dir";
-    if (entry.mode === "100644" || entry.mode === "100755" || entry.mode === "120000") kind = "file";
-    else if (entry.mode === "040000" || entry.mode === "40000" || entry.mode === "160000") kind = "dir";
+    if (entry.type === "blob" && ["100644", "100755", "120000"].includes(entry.mode)) kind = "file";
+    else if ((entry.type === "tree" && ["040000", "40000"].includes(entry.mode)) || (entry.type === "commit" && entry.mode === "160000")) kind = "dir";
     else return this.#skip(path, `unsupported mode ${entry.mode}`);
 
     let parent = this.root;
@@ -78,14 +79,12 @@ export class TreeIndex {
     const existing = parent.children.get(name);
     if (kind === "dir") {
       if (existing === undefined) parent.children.set(name, dir());
-      else if (existing.kind !== "dir") this.#skip(path, "directory collides with a file");
-      return;
+      else if (existing.kind !== "dir") return this.#skip(path, "directory collides with a file");
+      return entry.type === "tree";
     }
     if (existing !== undefined) return this.#skip(path, "file collides with a directory");
-    if (typeof entry.size !== "number" || !Number.isSafeInteger(entry.size) || entry.size < 0) {
-      fail("EIO", `tree entry ${JSON.stringify(path)} has no valid size`);
-    }
-    parent.children.set(name, { kind: "file", sha: entry.sha, len: entry.size, repoPath: [...this.#subdir, ...components], order: 0 });
+    parent.children.set(name, { kind: "file", sha: entry.sha, len: entry.size!, repoPath: [...this.#subdir, ...components], order: 0 });
+    return false;
   }
 
   /** Sorts every directory and assigns mount order. */

@@ -109,6 +109,13 @@ fn run(runtime: &tokio::runtime::Runtime, scenario: &Value) -> Result<(), String
     }
 
     let opened = runtime.block_on(builder.connect());
+    if let Some(counts) = scenario["open"]["requests"].as_object() {
+        for (kind, expected) in counts {
+            if Some(fake.count(kind)) != expected.as_u64() {
+                return Err(format!("open: expected {expected} {kind} requests, got {}", fake.count(kind)));
+            }
+        }
+    }
     let vfs = match (opened, scenario["open"]["error"].as_str()) {
         (Ok(_), Some(expected)) => return Err(format!("open: expected {expected}, mounted")),
         (Err(error), Some(expected)) if error.errno_name() == expected => return Ok(()),
@@ -161,10 +168,15 @@ fn run(runtime: &tokio::runtime::Runtime, scenario: &Value) -> Result<(), String
                     prefetch.path = path.to_owned();
                 }
                 prefetch.max_file_bytes = options["maxFileBytes"].as_u64();
-                let report = runtime
+                runtime
                     .block_on(vfs.repo().prefetch(prefetch))
-                    .map_err(|error| context(format!("prefetch failed: {error}")))?;
-                Ok(serde_json::json!({ "files": report.files, "bytes": report.bytes, "failed": report.failed }))
+                    .map_err(VfsError::from)
+                    .map(|report| {
+                        serde_json::json!({
+                            "files": report.files, "bytes": report.bytes,
+                            "failed": report.failed, "remaining": report.remaining,
+                        })
+                    })
             }
             "requests" => {
                 for (kind, expected) in step["expect"].as_object().expect("expect") {

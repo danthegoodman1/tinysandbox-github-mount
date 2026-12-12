@@ -10,6 +10,7 @@ use crate::config::Config;
 use crate::error::{ErrorKind, GithubError, GithubResult};
 use crate::oid::Oid;
 use crate::transport::{HttpRequest, HttpResponse, Method};
+use crate::tree::FileInfo;
 
 /// Characters kept literal in a path segment: RFC 3986 unreserved.
 const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -44,9 +45,15 @@ pub(crate) struct TreeEntry {
     pub mode: String,
     #[serde(rename = "type")]
     pub kind: String,
-    pub sha: String,
+    #[serde(deserialize_with = "deserialize_oid")]
+    pub sha: Oid,
     #[serde(default)]
     pub size: Option<u64>,
+}
+
+fn deserialize_oid<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Oid, D::Error> {
+    let hex = <&str>::deserialize(deserializer)?;
+    Oid::from_hex(hex).ok_or_else(|| serde::de::Error::custom("invalid tree object ID"))
 }
 
 #[derive(Deserialize)]
@@ -80,6 +87,24 @@ pub(crate) enum GraphqlBlob {
 pub(crate) struct Range {
     pub start: u64,
     pub end: u64,
+}
+
+impl Range {
+    fn matches(self, header: &str, len: u64) -> bool {
+        let Some((unit, span)) = header.trim().split_once(' ') else {
+            return false;
+        };
+        let Some((bounds, total)) = span.split_once('/') else {
+            return false;
+        };
+        let Some((start, end)) = bounds.split_once('-') else {
+            return false;
+        };
+        unit.eq_ignore_ascii_case("bytes")
+            && start.parse() == Ok(self.start)
+            && end.parse() == Ok(self.end - 1)
+            && (total == "*" || total.parse() == Ok(len))
+    }
 }
 
 pub(crate) struct Client {
@@ -129,8 +154,7 @@ impl Client {
                 .with_status(404),
             )),
             422 => Err(self.fail(
-                GithubError::new(ErrorKind::NotFound, format!("ref {git_ref:?} not found"))
-                    .with_status(422),
+                GithubError::new(ErrorKind::NotFound, format!("ref {git_ref:?} not found")).with_status(422),
             )),
             _ => Err(self.fail(status_error(&response, "resolve ref"))),
         }
@@ -153,14 +177,28 @@ impl Client {
                         format!("tree {treeish}: malformed listing: {err}"),
                     ))
                 })?;
+                if (!recursive && json.truncated)
+                    || json.tree.iter().any(|e| {
+                        e.kind == "blob"
+                            && match e.size {
+                                None => true,
+                                Some(0) => e.sha != Oid::for_blob(b""),
+                                Some(_) => false,
+                            }
+                    })
+                {
+                    return Err(self.fail(GithubError::new(
+                        ErrorKind::InvalidResponse,
+                        format!("tree {treeish}: incomplete listing"),
+                    )));
+                }
                 Ok(TreeListing {
                     truncated: json.truncated,
                     entries: json.tree,
                 })
             }
             404 => Err(self.fail(
-                GithubError::new(ErrorKind::NotFound, format!("tree {treeish} not found"))
-                    .with_status(404),
+                GithubError::new(ErrorKind::NotFound, format!("tree {treeish} not found")).with_status(404),
             )),
             422 => Err(self.fail(
                 GithubError::new(ErrorKind::NotADirectory, format!("{treeish} is not a tree"))
@@ -178,59 +216,77 @@ impl Client {
         }
     }
 
-    /// Fetches blob bytes through the REST API.
-    pub async fn blob(&self, oid: Oid, range: Option<Range>) -> GithubResult<Vec<u8>> {
-        let url = format!("{}/git/blobs/{oid}", self.repo_url());
-        let mut request = get(url, "application/vnd.github.raw");
-        add_range(&mut request, range);
-        let response = self.send(Kind::Blob, request).await?;
-        self.content(response, range, &format!("blob {oid}"))
-    }
-
-    /// Fetches file bytes through the raw host. `path` is repository-relative.
-    pub async fn raw(&self, commit: &str, path: &str, range: Option<Range>) -> GithubResult<Vec<u8>> {
-        let base = self.config.raw_base_url.as_deref().ok_or_else(|| {
-            GithubError::new(ErrorKind::InvalidInput, "raw reads are disabled")
-        })?;
-        let url = format!(
-            "{base}/{}/{}/{commit}/{}",
-            encode_segment(&self.config.owner),
-            encode_segment(&self.config.repo),
-            encode_path(path)
-        );
-        let mut request = HttpRequest {
-            method: Method::Get,
-            url,
-            headers: Vec::new(),
-            body: None,
-        };
-        add_range(&mut request, range);
-        let response = self.send(Kind::Raw, request).await?;
-        self.content(response, range, &format!("raw {path}"))
-    }
-
-    fn content(&self, response: HttpResponse, range: Option<Range>, what: &str) -> GithubResult<Vec<u8>> {
-        match (response.status, range) {
-            (200, None) | (206, Some(_)) => Ok(response.body),
-            (200, Some(range)) => {
-                // The server ignored Range and sent the whole body.
-                let start = usize::try_from(range.start).unwrap_or(usize::MAX);
-                let end = usize::try_from(range.end).unwrap_or(usize::MAX);
-                let body = response.body;
-                if start > body.len() {
-                    return Ok(Vec::new());
-                }
-                Ok(body[start..end.min(body.len())].to_vec())
-            }
-            (401 | 403, _) => Err(self.fail(status_error(&response, what))),
-            _ => Err(self.fail(
-                GithubError::new(
-                    ErrorKind::InvalidResponse,
-                    format!("{what}: unexpected HTTP {}", response.status),
+    /// Verify complete bodies even if a server ignored Range.
+    pub async fn content(
+        &self,
+        commit: &str,
+        file: &FileInfo,
+        range: Option<Range>,
+    ) -> GithubResult<Vec<u8>> {
+        let config = &self.config;
+        let (kind, mut request) =
+            if let Some(base) = config.raw_base_url.as_ref().filter(|_| config.uses_raw()) {
+                let path = match &config.subdir {
+                    Some(dir) => format!("{dir}/{}", file.path),
+                    None => file.path.to_string(),
+                };
+                let url = format!(
+                    "{base}/{}/{}/{commit}/{}",
+                    encode_segment(&config.owner),
+                    encode_segment(&config.repo),
+                    encode_path(&path)
+                );
+                (
+                    Kind::Raw,
+                    HttpRequest {
+                        method: Method::Get,
+                        url,
+                        headers: vec![],
+                        body: None,
+                    },
                 )
-                .with_status(response.status),
-            )),
+            } else {
+                let url = format!("{}/git/blobs/{}", self.repo_url(), file.oid);
+                (Kind::Blob, get(url, "application/vnd.github.raw"))
+            };
+        add_range(&mut request, range);
+        let response = self.send(kind, request).await?;
+        let invalid = |reason: &str| {
+            self.fail(
+                GithubError::new(ErrorKind::InvalidResponse, format!("/{}: {reason}", file.path))
+                    .with_status(response.status),
+            )
+        };
+        match (response.status, range) {
+            (200, _) => {}
+            (206, Some(span)) => {
+                if response.body.len() as u64 != span.end - span.start
+                    || !response
+                        .header("content-range")
+                        .is_some_and(|h| span.matches(h, file.len))
+                {
+                    return Err(invalid("inconsistent partial response"));
+                }
+                if span.start != 0 || span.end != file.len {
+                    return Ok(response.body);
+                }
+            }
+            (401 | 403, _) => return Err(self.fail(status_error(&response, &file.path))),
+            _ => return Err(invalid("unexpected HTTP response")),
         }
+        let body = response.body;
+        if body.len() as u64 != file.len || Oid::for_blob(&body) != file.oid {
+            return Err(self.fail(GithubError::new(
+                ErrorKind::Integrity,
+                format!("/{} does not match blob {}", file.path, file.oid),
+            )));
+        }
+        if let Some(span) = range
+            && (span.start != 0 || span.end != file.len)
+        {
+            return Ok(body[span.start as usize..span.end as usize].to_vec());
+        }
+        Ok(body)
     }
 
     /// Fetches the text of each blob in one GraphQL query. The result aligns
@@ -381,10 +437,9 @@ fn add_range(request: &mut HttpRequest, range: Option<Range>) {
 
 /// Returns the wait before retrying, or `None` when the response is final.
 fn retry_delay(response: &HttpResponse, retry: u32, base: Duration) -> Option<Duration> {
-    let rate_limit = match response.status {
-        500 | 502 | 503 | 504 => false,
-        429 => true,
-        403 if is_rate_limit(response) => true,
+    match response.status {
+        429 | 500 | 502 | 503 | 504 => {}
+        403 if is_rate_limit(response) => {}
         _ => return None,
     };
     if let Some(seconds) = response
@@ -393,17 +448,17 @@ fn retry_delay(response: &HttpResponse, retry: u32, base: Duration) -> Option<Du
     {
         return Some(Duration::from_secs(seconds));
     }
-    if rate_limit && response.header("x-ratelimit-remaining").map(str::trim) == Some("0")
+    if response.header("x-ratelimit-remaining").map(str::trim) == Some("0")
         && let Some(reset) = response
             .header("x-ratelimit-reset")
             .and_then(|value| value.trim().parse::<u64>().ok())
-        {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            return Some(Duration::from_secs(reset.saturating_sub(now)));
-        }
+    {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        return Some(Duration::from_secs(reset.saturating_sub(now)));
+    }
     Some(base.saturating_mul(1 << retry.min(20)))
 }
 

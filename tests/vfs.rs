@@ -8,11 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::{API, FakeGithub, FakeOptions, Fault, GRAPHQL, RAW};
-use tinysandbox::sandbox::Sandbox;
+use tinysandbox::sandbox::{Limits, PoolCapacity, Pools, Sandbox};
 use tinysandbox::vfs::{Errno, FileHandle, OpenMode, Vfs, VfsSnapshot};
-use tinysandbox_github::{
-    BlobCache, Builder, ErrorKind, GithubError, GithubVfs, PrefetchOptions, TokenFuture, TokenProvider,
-};
+use tinysandbox_github::{BlobCache, Builder, ErrorKind, GithubError, GithubVfs, TokenFuture, TokenProvider};
 
 fn builder(fake: &Arc<FakeGithub>, repo: &str) -> Builder {
     GithubVfs::builder("fixture", repo)
@@ -49,7 +47,10 @@ fn build_is_lazy_and_the_first_operation_mounts() {
     assert_eq!(vfs.stat("/README.md").expect("stat").len, 15);
     assert_eq!((fake.count("resolve"), fake.count("tree")), (1, 1));
     assert!(vfs.is_fast_path("/README.md"));
-    assert_eq!(vfs.repo().commit(), Some("df0c96712a82f809ea6a70a6af30aa30a1f06bdc"));
+    assert_eq!(
+        vfs.repo().commit(),
+        Some("df0c96712a82f809ea6a70a6af30aa30a1f06bdc")
+    );
 }
 
 #[test]
@@ -92,7 +93,13 @@ fn concurrent_reads_of_one_blob_share_one_request() {
             ..FakeOptions::default()
         },
     );
-    let vfs = Arc::new(builder(&fake, "basic").token("t").graphql(false).build().expect("build"));
+    let vfs = Arc::new(
+        builder(&fake, "basic")
+            .token("t")
+            .graphql(false)
+            .build()
+            .expect("build"),
+    );
     vfs.stat("/").expect("mount");
     let threads: Vec<_> = (0..8)
         .map(|_| {
@@ -109,16 +116,25 @@ fn concurrent_reads_of_one_blob_share_one_request() {
 #[test]
 fn handles_report_ebadf_for_writes_and_unknown_handles() {
     let fake = FakeGithub::new("basic", FakeOptions::default());
-    let vfs = builder(&fake, "basic").token("t").graphql(false).build().expect("build");
+    let vfs = builder(&fake, "basic")
+        .token("t")
+        .graphql(false)
+        .build()
+        .expect("build");
     let handle = vfs.open("/README.md", OpenMode::read_only()).expect("open");
     assert_eq!(vfs.write_at(handle, 0, b"x").unwrap_err().errno(), Errno::EBADF);
     assert_eq!(vfs.truncate(handle, 0).unwrap_err().errno(), Errno::EBADF);
     vfs.close(handle).expect("close");
     assert_eq!(vfs.close(handle).unwrap_err().errno(), Errno::EBADF);
     let mut buf = [0u8; 4];
-    assert_eq!(vfs.read_at(handle, 0, &mut buf).unwrap_err().errno(), Errno::EBADF);
     assert_eq!(
-        vfs.read_at(FileHandle::new(999), 0, &mut buf).unwrap_err().errno(),
+        vfs.read_at(handle, 0, &mut buf).unwrap_err().errno(),
+        Errno::EBADF
+    );
+    assert_eq!(
+        vfs.read_at(FileHandle::new(999), 0, &mut buf)
+            .unwrap_err()
+            .errno(),
         Errno::EBADF
     );
 }
@@ -126,7 +142,11 @@ fn handles_report_ebadf_for_writes_and_unknown_handles() {
 #[test]
 fn a_cached_blob_makes_its_handle_fast() {
     let fake = FakeGithub::new("basic", FakeOptions::default());
-    let vfs = builder(&fake, "basic").token("t").graphql(false).build().expect("build");
+    let vfs = builder(&fake, "basic")
+        .token("t")
+        .graphql(false)
+        .build()
+        .expect("build");
     let handle = vfs.open("/README.md", OpenMode::read_only()).expect("open");
     assert!(!vfs.is_fast_handle(handle));
     let mut buf = [0u8; 64];
@@ -141,8 +161,18 @@ fn mounts_sharing_a_cache_reuse_blobs() {
     let cache = Arc::new(BlobCache::new(1 << 20));
     let first = FakeGithub::new("basic", FakeOptions::default());
     let second = FakeGithub::new("basic", FakeOptions::default());
-    let a = builder(&first, "basic").token("t").graphql(false).cache(Arc::clone(&cache)).build().unwrap();
-    let b = builder(&second, "basic").token("t").graphql(false).cache(Arc::clone(&cache)).build().unwrap();
+    let a = builder(&first, "basic")
+        .token("t")
+        .graphql(false)
+        .cache(Arc::clone(&cache))
+        .build()
+        .unwrap();
+    let b = builder(&second, "basic")
+        .token("t")
+        .graphql(false)
+        .cache(Arc::clone(&cache))
+        .build()
+        .unwrap();
     assert_eq!(read_all(&a, "/src/main.rs"), b"fn main() {}\n");
     assert_eq!(read_all(&b, "/src/main.rs"), b"fn main() {}\n");
     assert_eq!((first.count("blob"), second.count("blob")), (1, 0));
@@ -154,11 +184,21 @@ fn a_cache_dir_persists_verified_blobs() {
     let dir = std::env::temp_dir().join(format!("tinysandbox-github-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let first = FakeGithub::new("basic", FakeOptions::default());
-    let a = builder(&first, "basic").token("t").graphql(false).cache_dir(&dir).build().unwrap();
+    let a = builder(&first, "basic")
+        .token("t")
+        .graphql(false)
+        .cache_dir(&dir)
+        .build()
+        .unwrap();
     assert_eq!(read_all(&a, "/README.md"), b"# basic\n\nhello\n");
 
     let second = FakeGithub::new("basic", FakeOptions::default());
-    let b = builder(&second, "basic").token("t").graphql(false).cache_dir(&dir).build().unwrap();
+    let b = builder(&second, "basic")
+        .token("t")
+        .graphql(false)
+        .cache_dir(&dir)
+        .build()
+        .unwrap();
     assert_eq!(read_all(&b, "/README.md"), b"# basic\n\nhello\n");
     assert_eq!(second.count("blob"), 0);
 
@@ -166,7 +206,12 @@ fn a_cache_dir_persists_verified_blobs() {
     let stored = dir.join("63").join("ae2bacac182057dc92e2f8fed0db51c380773b");
     std::fs::write(&stored, b"corrupt").unwrap();
     let third = FakeGithub::new("basic", FakeOptions::default());
-    let c = builder(&third, "basic").token("t").graphql(false).cache_dir(&dir).build().unwrap();
+    let c = builder(&third, "basic")
+        .token("t")
+        .graphql(false)
+        .cache_dir(&dir)
+        .build()
+        .unwrap();
     assert_eq!(read_all(&c, "/README.md"), b"# basic\n\nhello\n");
     assert_eq!(third.count("blob"), 1);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -233,36 +278,38 @@ fn snapshots_branch_the_same_commit() {
     assert_eq!(fake.count("blob"), 1);
 }
 
-#[test]
-fn the_standalone_repo_api_reads_without_tinysandbox_types() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let fake = FakeGithub::new("basic", FakeOptions::default());
-    let repo = builder(&fake, "basic").token("t").graphql(false).build_repo().unwrap();
-    runtime.block_on(async {
-        let entries = repo.readdir("/src").await.unwrap();
-        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(names, ["lib", "main.rs"]);
-        assert_eq!(&*repo.read("/src/lib/mod.rs").await.unwrap(), b"pub fn f() {}\n");
-        assert_eq!(repo.read("/src").await.unwrap_err().kind(), ErrorKind::IsADirectory);
-        let report = repo.prefetch(PrefetchOptions::default()).await.unwrap();
-        assert_eq!((report.files, report.failed), (11, 0));
-    });
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sandbox_runs_shell_commands_against_both_adapters() {
+    for mount_async in [true, false] {
+        check_shell(mount_async).await;
+    }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sandbox_runs_shell_commands_against_the_mount() {
+async fn check_shell(mount_async: bool) {
     let fake = FakeGithub::new("basic", FakeOptions::default());
     let vfs = builder(&fake, "basic").token("t").connect().await.expect("mount");
-    let sandbox = Sandbox::builder().mount("repo", vfs).cwd("/repo").build();
+    let sandbox = Sandbox::builder().cwd("/repo");
+    let sandbox = if mount_async {
+        sandbox.mount_async("repo", vfs)
+    } else {
+        sandbox.mount("repo", vfs)
+    }
+    .build();
 
     let result = sandbox.exec("cat README.md").await;
-    assert_eq!((result.exit_code, result.stdout.as_str()), (0, "# basic\n\nhello\n"));
+    assert_eq!(
+        (result.exit_code, result.stdout.as_str()),
+        (0, "# basic\n\nhello\n")
+    );
 
     let result = sandbox.exec("ls /repo/src").await;
     assert_eq!(result.stdout, "lib\nmain.rs\n");
 
     let result = sandbox.exec("grep -rn 'fn ' src | sort").await;
-    assert_eq!(result.stdout, "src/lib/mod.rs:1:pub fn f() {}\nsrc/main.rs:1:fn main() {}\n");
+    assert_eq!(
+        result.stdout,
+        "src/lib/mod.rs:1:pub fn f() {}\nsrc/main.rs:1:fn main() {}\n"
+    );
 
     let result = sandbox.exec("wc -c < data/large.txt").await;
     assert_eq!(result.stdout.trim(), "5000");
@@ -278,6 +325,123 @@ async fn a_sandbox_runs_shell_commands_against_the_mount() {
     assert_ne!(result.exit_code, 0);
 
     // grep -r over everything batches reads through GraphQL readahead.
-    assert!(fake.count("graphql") <= 3, "graphql requests: {}", fake.count("graphql"));
+    assert!(
+        fake.count("graphql") <= 3,
+        "graphql requests: {}",
+        fake.count("graphql")
+    );
     assert!(fake.count("blob") <= 1, "blob requests: {}", fake.count("blob"));
+}
+
+#[test]
+fn invalid_window_does_not_poison_the_handle() {
+    let fake = FakeGithub::new(
+        "basic",
+        FakeOptions {
+            faults: vec![Fault {
+                kind: "raw".into(),
+                status: 206,
+                times: 1,
+                headers: vec![("Content-Range".into(), "bytes 0-4/15".into())],
+                body: b"# bas".to_vec(),
+            }],
+            ..Default::default()
+        },
+    );
+    let vfs = builder(&fake, "basic")
+        .large_file_bytes(10)
+        .range_chunk_bytes(5)
+        .build()
+        .unwrap();
+    let handle = vfs.open("/README.md", OpenMode::read_only()).unwrap();
+    let mut buf = [0; 5];
+    assert_eq!(vfs.read_at(handle, 9, &mut buf).unwrap_err().errno(), Errno::EIO);
+    assert_eq!(vfs.read_at(handle, 9, &mut buf).unwrap(), 5);
+    assert_eq!(&buf, b"hello");
+    assert_eq!(fake.count("raw"), 2);
+}
+
+#[tokio::test]
+async fn async_and_sync_reads_share_windows_and_handle_lifetimes() {
+    use tinysandbox::vfs::{AsyncVfs, VfsContext};
+
+    let ctx = VfsContext::unscoped();
+    let fake = FakeGithub::new("basic", FakeOptions::default());
+    let vfs = builder(&fake, "basic")
+        .large_file_bytes(100)
+        .range_chunk_bytes(10)
+        .build()
+        .unwrap();
+    let path = "/data/large.txt";
+    assert_eq!(AsyncVfs::stat(&vfs, path, &ctx).await.unwrap().len, 5000);
+    assert_eq!(
+        AsyncVfs::open(&vfs, path, OpenMode::write_only(), &ctx)
+            .await
+            .unwrap_err()
+            .errno(),
+        Errno::EACCES
+    );
+    let handle = AsyncVfs::open(&vfs, path, OpenMode::read_only(), &ctx)
+        .await
+        .unwrap();
+    let (mut buf, n) = AsyncVfs::read_at(&vfs, handle, 0, vec![0; 32], &ctx)
+        .await
+        .unwrap();
+    assert_eq!(&buf[..n], b"line 0000\n");
+    assert_eq!(Vfs::read_at(&vfs, handle, 5, &mut buf).unwrap(), 5);
+    assert_eq!(Vfs::read_at(&vfs, handle, 10, &mut buf).unwrap(), 20);
+    let (buf, n) = AsyncVfs::read_at(&vfs, handle, 20, buf, &ctx).await.unwrap();
+    assert_eq!(&buf[..n], b"line 0002\n");
+    let (_, n) = AsyncVfs::read_at(&vfs, handle, 5000, buf, &ctx).await.unwrap();
+    assert_eq!(n, 0);
+    assert_eq!(fake.count("raw"), 2);
+    assert_eq!(
+        AsyncVfs::write_at(&vfs, handle, 0, vec![], &ctx)
+            .await
+            .unwrap_err()
+            .errno(),
+        Errno::EBADF
+    );
+    AsyncVfs::abort(&vfs, handle, &ctx).await.unwrap();
+    assert_eq!(Vfs::close(&vfs, handle).unwrap_err().errno(), Errno::EBADF);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_async_read_leaves_the_shared_blocking_worker_free() {
+    use tokio::time::timeout;
+
+    let pools = Pools::new(PoolCapacity::default().with_blocking_vfs_workers(1));
+    let gate = support::Gate::new(Default::default());
+    let slow = builder(&gate.fake, "basic")
+        .transport(gate.clone())
+        .connect()
+        .await
+        .unwrap();
+    let repo = slow.repo().clone();
+    let slow = Sandbox::builder()
+        .mount_async("repo", slow)
+        .pools(pools.clone())
+        .limits(Limits::default().with_wall_time(Duration::from_millis(500)))
+        .build();
+    let fake = FakeGithub::new("basic", FakeOptions::default());
+    let fast = builder(&fake, "basic").connect().await.unwrap();
+    let fast = Sandbox::builder().mount("repo", fast).pools(pools).build();
+
+    let cat = "cat /repo/README.md";
+    let blocked = tokio::spawn(async move { slow.exec(cat).await });
+    let limit = Duration::from_secs(3);
+    timeout(limit, gate.started.notified()).await.unwrap();
+    // Only the synchronous mount needs a blocking worker. It must complete
+    // while the first transfer is still held, before the first deadline.
+    let result = timeout(limit, fast.exec(cat)).await.unwrap();
+    assert_eq!(
+        (result.exit_code, result.stdout.as_str()),
+        (0, "# basic\n\nhello\n")
+    );
+    assert_eq!(fake.count("raw"), 1);
+    assert!(!blocked.is_finished());
+    let result = timeout(limit, blocked).await.unwrap().unwrap();
+    assert_eq!(result.exit_code, 124, "{}", result.stderr);
+    timeout(limit, gate.stopped.notified()).await.unwrap();
+    assert!(repo.cache().is_empty());
 }

@@ -109,6 +109,7 @@ pub struct Fault {
 pub struct FakeOptions {
     pub private: bool,
     pub token: Option<String>,
+    pub child_tree_status: Option<u16>,
     pub truncate_recursive_above: Option<usize>,
     pub graphql_text_limit: Option<usize>,
     pub faults: Vec<Fault>,
@@ -144,6 +145,7 @@ impl FakeOptions {
         Self {
             private: fake["private"].as_bool().unwrap_or(false),
             token: fake["token"].as_str().map(str::to_owned),
+            child_tree_status: fake["childTreeStatus"].as_u64().map(|s| s as u16),
             truncate_recursive_above: fake["truncateRecursiveAbove"].as_u64().map(|n| n as usize),
             graphql_text_limit: fake["graphqlTextLimit"].as_u64().map(|n| n as usize),
             faults,
@@ -317,6 +319,9 @@ impl FakeGithub {
         } else if let Some(tree) = self.fixture.commits.get(treeish) {
             tree.clone()
         } else if self.fixture.trees.contains_key(treeish) {
+            if let Some(code) = self.options.child_tree_status {
+                return status(code, "child tree fault");
+            }
             treeish.to_owned()
         } else {
             return status(404, "Not Found");
@@ -486,4 +491,50 @@ pub fn decode(path: &str) -> String {
         }
     }
     String::from_utf8(out).expect("decoded path is UTF-8")
+}
+
+/// Hold content responses until the test releases them. Dropping the
+/// transport future also signals completion so cancellation is observable.
+pub struct Gate {
+    pub fake: Arc<FakeGithub>,
+    pub started: tokio::sync::Notify,
+    pub resume: Arc<tokio::sync::Semaphore>,
+    pub stopped: Arc<tokio::sync::Notify>,
+}
+
+impl Gate {
+    pub fn new(options: FakeOptions) -> Arc<Self> {
+        Arc::new(Self {
+            fake: FakeGithub::new("basic", options),
+            started: tokio::sync::Notify::new(),
+            resume: Arc::new(tokio::sync::Semaphore::new(0)),
+            stopped: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+}
+
+struct OnDrop(Arc<tokio::sync::Notify>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+impl Transport for Gate {
+    fn send(&self, request: HttpRequest) -> TransportFuture {
+        let pause = matches!(classify(&request.url), "blob" | "raw");
+        let response = self.fake.send(request);
+        if !pause {
+            return response;
+        }
+        let finished = OnDrop(self.stopped.clone());
+        let permits = self.resume.clone();
+        self.started.notify_one();
+        Box::pin(async move {
+            let _finished = finished;
+            permits.acquire().await.unwrap().forget();
+            response.await
+        })
+    }
 }

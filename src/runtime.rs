@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use crate::error::{ErrorKind, GithubError, GithubResult};
 
-fn runtime() -> GithubResult<&'static tokio::runtime::Runtime> {
+pub(crate) fn runtime() -> GithubResult<&'static tokio::runtime::Runtime> {
     static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
@@ -21,16 +21,27 @@ fn runtime() -> GithubResult<&'static tokio::runtime::Runtime> {
         .map_err(|err| GithubError::new(ErrorKind::Transport, format!("runtime failed to start: {err}")))
 }
 
+pub(crate) struct AbortOnDrop(pub tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) fn join_error(err: tokio::task::JoinError) -> GithubError {
+    GithubError::new(ErrorKind::Transport, format!("mount task failed: {err}"))
+}
+
 /// Runs `future` on the private runtime and awaits it from any executor.
 pub(crate) async fn spawn<F, T>(future: F) -> GithubResult<T>
 where
     F: Future<Output = GithubResult<T>> + Send + 'static,
     T: Send + 'static,
 {
-    runtime()?
-        .spawn(future)
-        .await
-        .map_err(|err| GithubError::new(ErrorKind::Transport, format!("mount task failed: {err}")))?
+    let task = runtime()?.spawn(future);
+    let _cancel = AbortOnDrop(task.abort_handle());
+    task.await.map_err(join_error)?
 }
 
 /// Runs `future` on the private runtime and blocks the calling thread.

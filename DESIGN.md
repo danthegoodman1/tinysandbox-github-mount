@@ -12,7 +12,7 @@ algorithms, and errno mapping. This document explains the choices behind it.
 
 | Package | Language | Runs in | Plugs into |
 | --- | --- | --- | --- |
-| `tinysandbox-github` (crate) | Rust | Any tinysandbox host | `Sandbox::builder().mount(...)` |
+| `tinysandbox-github` (crate) | Rust | Any tinysandbox host | `mount_async(...)` or `mount(...)` |
 | `@tinysandbox/github` (npm, `js/`) | TypeScript, zero dependencies, global `fetch` | Node ≥ 20, browsers, Workers, Convex, Deno | `@tinysandbox/js-runtime` `vfs`, `@tinysandbox/tinysandbox` `{ type: 'custom' }` |
 
 Both implementations run the same scenarios in `spec/` against an in-process
@@ -130,10 +130,18 @@ follows, and anonymous reads go through the API.
 
 ## Caching
 
-- **Tree index:** in memory after the listing, children sorted by name.
+- Each listing feeds the in-memory index directly. Only a bounded set of
+  listing jobs runs at a time. Sorting children assigns each directory a
+  contiguous range of files for targeted prefetch.
 - **Blob cache:** byte-bounded LRU keyed by blob SHA (256 MiB default),
   shareable across mounts and sandboxes. Concurrent loads of one blob share
   one request, including loads that join another read's readahead batch.
+  The cache tracks each SHA through REST fallback. A reader can leave
+  without cancelling another reader's transfer. After a failure a different
+  mount can retry with its own source.
+- Prefetch deduplicates eligible SHAs and reports actual memory residency
+  at completion. `remaining` includes failed loads and evictions. No entries
+  are pinned by prefetch.
 - **Persistent layer:** `cache_dir` in Rust stores verified blobs as
   `{dir}/{aa}/{rest}`; `blobStore` in TypeScript takes any
   `{ get(sha), put(sha, bytes) }` store. Entries are re-verified on read.
@@ -143,10 +151,15 @@ follows, and anonymous reads go through the API.
 
 ## Rust implementation
 
-- The `Vfs` trait is synchronous, and the sandbox runs slow operations on
-  `spawn_blocking` threads. Requests run on a private Tokio runtime with
-  `reqwest` and rustls, bridged the same way as `S3Vfs`. Owning the runtime
-  keeps pooled connections valid whatever runtime the caller uses.
+- `GithubVfs` implements both `AsyncVfs` and `Vfs`. The adapters share mode
+  checks, handle state, range windows and close behavior. `mount_async`
+  observes `VfsContext` cancellation and deadlines during network waits.
+  `mount` uses a blocking worker for cold reads and supports snapshots.
+- Warm `GithubRepo` operations complete on the caller's first poll. Requests
+  run on a private Tokio runtime to keep pooled connections valid across
+  caller runtimes. Dropping the last caller aborts pending transfers.
+  Up to eight disk jobs run on blocking threads, leaving the two network
+  workers free. A filesystem call already in progress may finish.
 - `is_fast_path` returns true once the tree is listed, because `stat`,
   `readdir`, and `open` then answer from memory. `is_fast_handle` returns true
   when the handle's blob is cached, and pins it so eviction cannot turn an
@@ -161,8 +174,9 @@ follows, and anonymous reads go through the API.
 
 ## TypeScript implementation
 
-- Plain `fetch` and WebCrypto, no dependencies. A run's `VfsContext.signal`
-  becomes the fetch signal, so a cancelled run cancels its requests.
+- Plain `fetch` and WebCrypto, no runtime dependencies. The final caller
+  leaving a shared request aborts its fetch. Public cache and store APIs
+  copy byte arrays so only the mount can borrow verified data.
 - One `GithubMount` class with two adapters, because tinysandbox exposes two
   JS `Vfs` shapes: `runtimeVfs()` for `@tinysandbox/js-runtime` (positional
   arguments, `readAt` fills a buffer) and `sandboxVfs()` for the Node
@@ -193,11 +207,9 @@ napi-rs binding would be the weakest option:
 A wasm build of the Rust crate runs everywhere but routes async `fetch`
 through JS glue, adds a few hundred KB, and makes synchronous answers awkward.
 
-The Rust crate is about 2,900 lines and the TypeScript package about 1,400.
-The shared `spec/` holds fixture
-repositories built with real git, 49 scenarios with expected results and
-request counts, and the fake GitHub's behavior; each test suite implements the
-fake and replays every scenario.
+The shared `spec/` holds fixture repositories built with Git, scenarios with
+expected results and request counts, and the fake GitHub's behavior. Each
+test suite implements the fake and replays every scenario.
 
 ## Next steps
 
@@ -219,5 +231,3 @@ fake and replays every scenario.
 3. One JS `Vfs` shape shared by the Node binding and js-runtime.
 4. A symlink file type, and a copy-on-write overlay VFS so agents can edit a
    mounted checkout.
-5. `@tinysandbox/tinysandbox` 0.9.0 ignores the constructor's `cwd` when
-   `mounts` is given; `pwd` prints `/`.

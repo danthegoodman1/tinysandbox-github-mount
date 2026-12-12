@@ -53,5 +53,36 @@
       { "op": "readdir", "path": "/lib", "expect": [{ "name": "mod.rs", "fileType": "file", "len": 14 }] },
       { "op": "stat", "path": "/main.rs", "expect": { "fileType": "file", "len": 13 } }
     ]
+  },
+  {
+    "name": "a truncated flat listing fails the mount",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "tree", "status": 200, "times": 2, "body": "{\"tree\":[],\"truncated\":true}" }] },
+    "open": { "error": "EIO", "requests": { "tree": 2 } }
+  },
+  {
+    "name": "a missing blob size fails the mount",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "tree", "status": 200, "body": "{\"tree\":[{\"path\":\"f\",\"type\":\"blob\",\"mode\":\"100644\",\"sha\":\"63ae2bacac182057dc92e2f8fed0db51c380773b\"}]}" }] },
+    "open": { "error": "EIO" }
+  },
+  {
+    "name": "a zero size with a nonempty blob SHA fails the mount",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "tree", "status": 200, "body": "{\"tree\":[{\"path\":\"f\",\"type\":\"blob\",\"size\":0,\"mode\":\"100644\",\"sha\":\"63ae2bacac182057dc92e2f8fed0db51c380773b\"}]}" }] },
+    "open": { "error": "EIO" }
+  },
+  {
+    "name": "a malformed object id fails the mount",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "tree", "status": 200, "body": "{\"tree\":[{\"path\":\"dir\",\"type\":\"tree\",\"mode\":\"040000\",\"sha\":\"bad\"}]}" }] },
+    "open": { "error": "EIO" }
+  },
+  {
+    "name": "a failed child listing is EIO and stops queued siblings",
+    "fixture": "wide",
+    "mount": { "concurrency": 1 },
+    "fake": { "truncateRecursiveAbove": 6, "childTreeStatus": 401 },
+    "open": { "error": "EIO", "requests": { "tree": 3 } }
   }
 ]

@@ -79,5 +79,52 @@
       { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
       { "op": "requests", "expect": { "raw": 2, "blob": 0 } }
     ]
+  },
+  {
+    "name": "a shifted or short partial response cannot populate a window",
+    "fixture": "basic",
+    "mount": { "largeFileBytes": 100, "rangeChunkBytes": 10 },
+    "fake": { "faults": [
+      { "kind": "raw", "status": 206, "headers": { "content-range": "bytes 0-9/5000" }, "body": "line 0000\n" },
+      { "kind": "raw", "status": 206, "headers": { "content-range": "bytes 10-19/5001" }, "body": "line 0001\n" },
+      { "kind": "raw", "status": 206, "headers": { "content-range": "bytes 10-19/5000" }, "body": "short" },
+      { "kind": "raw", "status": 206, "headers": { "content-range": "bytes 10-19/*" }, "body": "line 0001\n" }
+    ] },
+    "steps": [
+      { "op": "readAt", "path": "/data/large.txt", "offset": 10, "length": 10, "error": "EIO" },
+      { "op": "readAt", "path": "/data/large.txt", "offset": 10, "length": 10, "error": "EIO" },
+      { "op": "readAt", "path": "/data/large.txt", "offset": 10, "length": 10, "error": "EIO" },
+      { "op": "readAt", "path": "/data/large.txt", "offset": 10, "length": 10, "expect": { "utf8": "line 0001\n" } },
+      { "op": "requests", "expect": { "raw": 4 } }
+    ]
+  },
+  {
+    "name": "a server ignoring Range must return the entire correct blob",
+    "fixture": "basic",
+    "mount": { "token": "test-token", "largeFileBytes": 10, "rangeChunkBytes": 5 },
+    "fake": { "faults": [
+      { "kind": "blob", "status": 200, "body": "hello" },
+      { "kind": "blob", "status": 200, "body": "# basic\n\nHELLO\n" },
+      { "kind": "blob", "status": 200, "body": "# basic\n\nhello\n" }
+    ] },
+    "steps": [
+      { "op": "readAt", "path": "/README.md", "offset": 9, "length": 5, "error": "EIO" },
+      { "op": "readAt", "path": "/README.md", "offset": 9, "length": 5, "error": "EIO" },
+      { "op": "readAt", "path": "/README.md", "offset": 9, "length": 5, "expect": { "utf8": "hello" } },
+      { "op": "requests", "expect": { "blob": 3, "graphql": 0 } }
+    ]
+  },
+  {
+    "name": "a cached SHA cannot override a contradictory tree size",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "tree", "status": 200, "body": "{\"tree\":[{\"path\":\"README.md\",\"type\":\"blob\",\"mode\":\"100644\",\"sha\":\"63ae2bacac182057dc92e2f8fed0db51c380773b\",\"size\":15},{\"path\":\"wrong.txt\",\"type\":\"blob\",\"mode\":\"100644\",\"sha\":\"63ae2bacac182057dc92e2f8fed0db51c380773b\",\"size\":10}]}" }] },
+    "steps": [
+      { "op": "readAt", "path": "/README.md", "offset": 0, "length": 1, "expect": { "utf8": "#" } },
+      { "op": "readAt", "path": "/wrong.txt", "offset": 0, "length": 1, "error": "EIO" },
+      { "op": "prefetch", "options": { "path": "/wrong.txt" }, "error": "EIO" },
+      { "op": "prefetch", "error": "EIO" },
+      { "op": "readAt", "path": "/README.md", "offset": 0, "length": 1, "expect": { "utf8": "#" } },
+      { "op": "requests", "expect": { "raw": 1 } }
+    ]
   }
 ]

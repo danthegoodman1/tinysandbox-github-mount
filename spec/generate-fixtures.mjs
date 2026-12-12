@@ -119,10 +119,17 @@ function buildWide(root) {
   return dump(root, { defaultBranch: "trunk", branches: { trunk }, tags: {} });
 }
 
+function buildDuplicates(root) {
+  git(root, ["init", "-q", "-b", "main"]);
+  for (const name of ["a", "b", "c"]) write(root, name, "# basic\n\nhello\n");
+  const main = commit(root, "shared blob");
+  return dump(root, { defaultBranch: "main", branches: { main }, tags: {} });
+}
+
 const work = mkdtempSync(join(tmpdir(), "tinysandbox-github-fixtures-"));
 try {
   mkdirSync(outDir, { recursive: true });
-  for (const [name, build] of [["basic", buildBasic], ["wide", buildWide]]) {
+  for (const [name, build] of [["basic", buildBasic], ["wide", buildWide], ["duplicates", buildDuplicates]]) {
     const root = join(work, name);
     mkdirSync(root);
     const fixture = build(root);

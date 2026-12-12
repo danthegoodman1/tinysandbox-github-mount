@@ -102,14 +102,14 @@
     "fixture": "basic",
     "mount": { "token": "test-token", "graphqlBatchFiles": 5 },
     "steps": [
-      { "op": "prefetch", "expect": { "files": 12, "bytes": 5192, "failed": 0 } },
+      { "op": "prefetch", "expect": { "files": 12, "bytes": 5192, "failed": 0, "remaining": 0 } },
       { "op": "requests", "expect": { "graphql": 3, "blob": 1 } },
       { "op": "read", "path": "/README.md", "expect": { "utf8": "# basic\n\nhello\n" } },
       { "op": "read", "path": "/assets/logo.bin", "expect": { "base64": "iVBORw0KGgoAAP/+AAECAw==" } },
       { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
       { "op": "read", "path": "/ünï cødé.txt", "expect": { "utf8": "unicode\n" } },
       { "op": "requests", "expect": { "graphql": 3, "blob": 1 } },
-      { "op": "prefetch", "expect": { "files": 0, "bytes": 0, "failed": 0 } },
+      { "op": "prefetch", "expect": { "files": 0, "bytes": 0, "failed": 0, "remaining": 0 } },
       { "op": "requests", "expect": { "graphql": 3, "blob": 1 } }
     ]
   },
@@ -118,7 +118,7 @@
     "fixture": "basic",
     "mount": { "token": "test-token", "graphqlBatchBytes": 100 },
     "steps": [
-      { "op": "prefetch", "expect": { "files": 12, "bytes": 5192, "failed": 0 } },
+      { "op": "prefetch", "expect": { "files": 12, "bytes": 5192, "failed": 0, "remaining": 0 } },
       { "op": "requests", "expect": { "graphql": 4, "blob": 1 } }
     ]
   },
@@ -127,9 +127,9 @@
     "fixture": "basic",
     "mount": { "token": "test-token" },
     "steps": [
-      { "op": "prefetch", "options": { "path": "/src" }, "expect": { "files": 2, "bytes": 27, "failed": 0 } },
+      { "op": "prefetch", "options": { "path": "/src" }, "expect": { "files": 2, "bytes": 27, "failed": 0, "remaining": 0 } },
       { "op": "requests", "expect": { "graphql": 1, "blob": 0 } },
-      { "op": "prefetch", "options": { "maxFileBytes": 100 }, "expect": { "files": 9, "bytes": 165, "failed": 0 } },
+      { "op": "prefetch", "options": { "maxFileBytes": 100 }, "expect": { "files": 9, "bytes": 165, "failed": 0, "remaining": 0 } },
       { "op": "requests", "expect": { "graphql": 2, "blob": 1 } },
       { "op": "read", "path": "/data/large.txt", "expect": { "gitBlob": "7f35aa69b0cdb0ab2f8f61ede93b197d0b89e9ae", "len": 5000 } },
       { "op": "requests", "expect": { "graphql": 3, "blob": 1 } }
@@ -140,7 +140,7 @@
     "fixture": "basic",
     "mount": { "token": "test-token", "graphql": false },
     "steps": [
-      { "op": "prefetch", "expect": { "files": 12, "bytes": 5192, "failed": 0 } },
+      { "op": "prefetch", "expect": { "files": 12, "bytes": 5192, "failed": 0, "remaining": 0 } },
       { "op": "requests", "expect": { "graphql": 0, "blob": 12 } }
     ]
   },
@@ -149,8 +149,55 @@
     "fixture": "basic",
     "mount": {},
     "steps": [
-      { "op": "prefetch", "options": { "path": "/src" }, "expect": { "files": 2, "bytes": 27, "failed": 0 } },
+      { "op": "prefetch", "options": { "path": "/src" }, "expect": { "files": 2, "bytes": 27, "failed": 0, "remaining": 0 } },
       { "op": "requests", "expect": { "raw": 2, "graphql": 0 } }
+    ]
+  },
+  {
+    "name": "prefetch deduplicates before batching and counts unique resident blobs",
+    "fixture": "duplicates",
+    "mount": { "token": "test-token", "graphqlBatchFiles": 1, "concurrency": 1 },
+    "steps": [
+      { "op": "prefetch", "expect": { "files": 1, "bytes": 15, "failed": 0, "remaining": 0 } },
+      { "op": "read", "path": "/b", "expect": { "utf8": "# basic\n\nhello\n" } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 0 } }
+    ]
+  },
+  {
+    "name": "readahead cannot evict the requested blob from a tiny cache",
+    "fixture": "wide",
+    "mount": { "token": "test-token", "cacheBytes": 3, "readaheadFiles": 2 },
+    "steps": [
+      { "op": "read", "path": "/a/f0.txt", "expect": { "utf8": "a0\n" } },
+      { "op": "read", "path": "/a/f0.txt", "expect": { "utf8": "a0\n" } },
+      { "op": "requests", "expect": { "graphql": 1 } }
+    ]
+  },
+  {
+    "name": "a disabled cache reports outstanding files after prefetch",
+    "fixture": "basic",
+    "mount": { "cacheBytes": 0 },
+    "steps": [
+      { "op": "prefetch", "options": { "path": "/README.md" }, "expect": { "files": 0, "bytes": 0, "failed": 0, "remaining": 1 } }
+    ]
+  },
+  {
+    "name": "prefetch accounts for eviction of initially warm blobs",
+    "fixture": "basic",
+    "mount": { "cacheBytes": 15, "concurrency": 1 },
+    "steps": [
+      { "op": "read", "path": "/src/main.rs", "expect": { "utf8": "fn main() {}\n" } },
+      { "op": "prefetch", "options": { "path": "/src" }, "expect": { "files": 1, "bytes": 14, "failed": 0, "remaining": 1 } }
+    ]
+  },
+  {
+    "name": "prefetch separates failures from capacity misses",
+    "fixture": "basic",
+    "mount": { "token": "test-token" },
+    "fake": { "faults": [{ "kind": "graphql", "status": 400 }, { "kind": "blob", "status": 401 }] },
+    "steps": [
+      { "op": "prefetch", "options": { "path": "/README.md" }, "expect": { "files": 0, "bytes": 0, "failed": 1, "remaining": 1 } },
+      { "op": "requests", "expect": { "graphql": 1, "blob": 1 } }
     ]
   }
 ]
