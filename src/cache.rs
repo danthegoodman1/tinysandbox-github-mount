@@ -2,7 +2,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use tokio::sync::watch;
+
+use crate::{config::Config, runtime};
 
 use crate::error::{ErrorKind, GithubError, GithubResult};
 use crate::oid::Oid;
@@ -17,6 +22,7 @@ pub struct BlobCache {
 #[derive(Default)]
 struct State {
     entries: HashMap<Oid, Entry>,
+    loading: HashMap<Oid, Weak<Interest>>,
     recency: BTreeMap<u64, Oid>,
     tick: u64,
     bytes: u64,
@@ -39,13 +45,7 @@ impl BlobCache {
     /// Returns the cached body and marks it recently used.
     pub fn get(&self, oid: &Oid) -> Option<Arc<[u8]>> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = &mut *state;
-        let entry = state.entries.get_mut(oid)?;
-        state.recency.remove(&entry.tick);
-        state.tick += 1;
-        entry.tick = state.tick;
-        state.recency.insert(entry.tick, *oid);
-        Some(Arc::clone(&entry.data))
+        state.get(oid)
     }
 
     /// Reports whether a body is cached without touching its recency.
@@ -118,7 +118,126 @@ impl BlobCache {
     }
 }
 
+impl State {
+    fn get(&mut self, oid: &Oid) -> Option<Arc<[u8]>> {
+        let entry = self.entries.get_mut(oid)?;
+        self.recency.remove(&entry.tick);
+        self.tick += 1;
+        entry.tick = self.tick;
+        self.recency.insert(entry.tick, *oid);
+        Some(Arc::clone(&entry.data))
+    }
+
+}
+
+// A caller holds an interest in a specific SHA. Only callers keep these
+// alive. A batch may have several interests sharing the same task.
+type Body = Arc<[u8]>;
+type Slot = Option<GithubResult<Body>>;
+
+struct Interest {
+    source: Weak<Config>,
+    result: watch::Receiver<Slot>,
+    task: Mutex<Option<Arc<runtime::AbortOnDrop>>>,
+}
+
+pub(crate) enum Claim {
+    Hit(Body),
+    Wait(Waiter),
+    Owner(Owner),
+}
+
+pub(crate) struct Waiter(Arc<Interest>);
+
+impl Waiter {
+    /// None releases a speculative miss, or lets a different mount try its own source.
+    pub async fn wait(self, source: &Arc<Config>) -> Option<GithubResult<Body>> {
+        let mut rx = self.0.result.clone();
+        let result = rx.wait_for(Option::is_some).await.ok()?.clone()?;
+        if result.is_err() && !self.0.source.ptr_eq(&Arc::downgrade(source)) {
+            return None;
+        }
+        Some(result)
+    }
+}
+
+pub(crate) struct Owner {
+    interest: Arc<Interest>,
+    publisher: Publisher,
+}
+
+pub(crate) struct Publisher {
+    cache: Arc<BlobCache>,
+    pub oid: Oid,
+    interest: Weak<Interest>,
+    sender: watch::Sender<Slot>,
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        let mut state = self.cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.loading.get(&self.oid).is_some_and(|current| current.ptr_eq(&self.interest)) {
+            state.loading.remove(&self.oid);
+        }
+    }
+}
+
+impl Publisher {
+    /// Retain the claim across the gap between GraphQL and REST dispatch.
+    pub fn fallback(self) -> Option<Owner> {
+        Some(Owner { interest: self.interest.upgrade()?, publisher: self })
+    }
+
+    pub fn finish(self, result: GithubResult<Body>) {
+        // Unregister before waking waiters, including those retrying a foreign error.
+        let sender = self.sender.clone();
+        drop(self);
+        sender.send_replace(Some(result));
+    }
+}
+
+impl Owner {
+    /// Move only publishers onto the worker. Cancelling the initiating
+    /// caller drops its interests, but joined readers keep the job alive.
+    pub async fn run<T: Send + 'static, F: Future<Output = T> + Send + 'static>(
+        owners: Vec<Self>,
+        work: impl FnOnce(Vec<Publisher>) -> F,
+    ) -> GithubResult<T> {
+        let (interests, publishers): (Vec<_>, Vec<_>) = owners.into_iter()
+            .map(|o| (o.interest, o.publisher)).unzip();
+        let job = runtime::runtime()?.spawn(work(publishers));
+        let abort = Arc::new(runtime::AbortOnDrop(job.abort_handle()));
+        for interest in &interests {
+            *interest.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(abort.clone());
+        }
+        job.await.map_err(runtime::join_error)
+    }
+}
+
+impl BlobCache {
+    pub(crate) fn claim(self: &Arc<Self>, oid: Oid, source: &Arc<Config>) -> Claim {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(data) = state.get(&oid) {
+            return Claim::Hit(data);
+        }
+        if let Some(existing) = state.loading.get(&oid).and_then(Weak::upgrade) {
+            return Claim::Wait(Waiter(existing));
+        }
+        let (sender, result) = watch::channel(None);
+        let interest = Arc::new(Interest {
+            source: Arc::downgrade(source), result, task: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&interest);
+        state.loading.insert(oid, weak.clone());
+        Claim::Owner(Owner {
+            interest,
+            publisher: Publisher { cache: self.clone(), oid, interest: weak, sender },
+        })
+    }
+}
+
 /// Content-addressed blob files under one directory: `{dir}/{aa}/{rest}`.
+#[derive(Clone)]
 pub(crate) struct DiskCache {
     dir: PathBuf,
 }
@@ -134,24 +253,46 @@ impl DiskCache {
     }
 
     /// Returns the stored body when it still hashes to `oid`.
-    pub fn get(&self, oid: &Oid) -> Option<Vec<u8>> {
-        let data = fs::read(self.path(oid)).ok()?;
-        (Oid::for_blob(&data) == *oid).then_some(data)
+    pub async fn get(&self, oid: Oid) -> Option<Vec<u8>> {
+        let path = self.path(&oid);
+        disk_job(move || {
+            let data = fs::read(path).ok()?;
+            (Oid::for_blob(&data) == oid).then_some(data)
+        }).await.flatten()
     }
 
     /// Stores a verified body; failures only cost a later refetch.
-    pub fn put(&self, oid: &Oid, data: &[u8]) {
+    pub async fn put(&self, oid: Oid, data: Body) {
+        let disk = self.clone();
+        disk_job(move || disk.write(&oid, &data)).await;
+    }
+
+    fn write(&self, oid: &Oid, data: &[u8]) {
         let path = self.path(oid);
         let Some(parent) = path.parent() else { return };
         if fs::create_dir_all(parent).is_err() {
             return;
         }
-        let temp = parent.join(format!(".{}.{}.tmp", oid.to_hex(), std::process::id()));
+        // Independent mounts may publish the same SHA to a shared directory.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".{}.{}.{id}.tmp", oid.to_hex(), std::process::id()));
         let written = fs::File::create(&temp).and_then(|mut file| file.write_all(data));
         if written.is_err() || fs::rename(&temp, &path).is_err() {
             let _ = fs::remove_file(&temp);
         }
     }
+}
+
+// The private runtime serves every mount. Keep blocking filesystem work
+// off its network threads and bound it even across concurrent prefetches.
+async fn disk_job<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    let permit = SLOTS.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        run()
+    }).await.ok()
 }
 
 #[cfg(test)]

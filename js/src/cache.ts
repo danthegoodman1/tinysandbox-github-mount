@@ -49,6 +49,26 @@ class CacheState {
   readonly #entries = new Map<string, Uint8Array>();
   #bytes = 0;
 
+  readonly #pending = new Map<string, PendingLoad>();
+
+  loading(sha: string): boolean {
+    return this.#pending.has(sha);
+  }
+
+  claim(sha: string, source: object, group: LoadGroup): Claim {
+    const bytes = this.get(sha);
+    if (bytes) return { kind: "hit", bytes };
+    const previous = this.#pending.get(sha);
+    if (previous && !previous.group.signal.aborted) return { kind: "wait", load: previous };
+    const load = new PendingLoad(group, source, (data) => {
+      if (this.#pending.get(sha) !== load) return;
+      this.#pending.delete(sha);
+      if (data) this.set(sha, data);
+    });
+    this.#pending.set(sha, load);
+    return { kind: "owner", load };
+  }
+
   /** Total bytes held. */
   get bytes(): number {
     return this.#bytes;
@@ -103,43 +123,70 @@ class CacheState {
   }
 }
 
-/**
- * In-flight loads per cache, shared by every mount on that cache. A load
- * resolves to the body, or to `undefined` when a batch ended without it.
- */
-const inflight = new WeakMap<BlobCache, Map<string, Promise<Uint8Array | undefined>>>();
+// A group covers one HTTP request and all its aliases. Only the last
+// cancelling caller may abort work shared with another reader.
+export class LoadGroup {
+  readonly #controller = new AbortController();
+  #users = 0;
 
-export interface PendingLoad {
-  resolve(bytes: Uint8Array | undefined): void;
-  reject(error: unknown): void;
+  get signal(): AbortSignal { return this.#controller.signal; }
+
+  async join<T>(caller: AbortSignal | undefined, start: () => Promise<T>): Promise<T> {
+    caller?.throwIfAborted();
+    this.#users++;
+    let abort: (() => void) | undefined;
+    try {
+      if (!caller) return await start();
+      const stopped = new Promise<never>((_, reject) => {
+        abort = () => reject(caller.reason);
+        caller.addEventListener("abort", abort, { once: true });
+      });
+      return await Promise.race([start(), stopped]);
+    } finally {
+      if (abort) caller!.removeEventListener("abort", abort);
+      if (--this.#users === 0 && caller?.aborted) this.#controller.abort();
+    }
+  }
 }
 
-export function loadingOf(cache: BlobCache, sha: string): Promise<Uint8Array | undefined> | undefined {
-  return inflight.get(cache)?.get(sha);
-}
+export type Claim =
+  | { kind: "hit"; bytes: Uint8Array }
+  | { kind: "wait"; load: PendingLoad }
+  | { kind: "owner"; load: PendingLoad };
 
-/** Registers a load of `sha`; the caller must settle it. */
-export function beginLoad(cache: BlobCache, sha: string): PendingLoad {
-  let loads = inflight.get(cache);
-  if (!loads) inflight.set(cache, (loads = new Map()));
-  let settle!: PendingLoad;
-  const promise = new Promise<Uint8Array | undefined>((resolve, reject) => {
-    settle = { resolve, reject };
-  });
-  // Waiters observe failures; the registry itself must never raise an unhandled rejection.
-  promise.catch(() => {});
-  loads.set(sha, promise);
-  const finish = () => {
-    if (loads.get(sha) === promise) loads.delete(sha);
-  };
-  return {
-    resolve(bytes) {
-      finish();
-      settle.resolve(bytes);
-    },
-    reject(error) {
-      finish();
-      settle.reject(error);
-    },
-  };
+export class PendingLoad {
+  readonly #result: Promise<Uint8Array | undefined>;
+  #resolve!: (bytes?: Uint8Array) => void;
+  #reject!: (error: unknown) => void;
+
+  constructor(
+    readonly group: LoadGroup,
+    readonly source: object,
+    readonly release: (bytes?: Uint8Array) => void,
+  ) {
+    this.#result = new Promise((resolve, reject) => {
+      this.#resolve = resolve;
+      this.#reject = reject;
+    });
+    this.#result.catch(() => {}); // There may be no subscribers.
+  }
+
+  async wait(source: object, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+    try {
+      return await this.group.join(signal, () => this.#result);
+    } catch (error) {
+      if (signal?.aborted || this.source === source) throw error;
+      return undefined; // Another mount may succeed through a different source.
+    }
+  }
+
+  resolve(bytes?: Uint8Array): void {
+    this.release(bytes);
+    this.#resolve(bytes);
+  }
+
+  reject(error: unknown): void {
+    this.release();
+    this.#reject(error);
+  }
 }

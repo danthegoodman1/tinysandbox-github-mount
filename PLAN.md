@@ -92,12 +92,12 @@ A strict consumer of the packed JS library failed with `TS2322` at `vfs: mount.s
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Work | 3A Unify SHA ownership | Missing: cache-scoped Rust claims replacing [per-repo state](src/repo.rs#L89) and atomic JS registration replacing [unconditional beginLoad](js/src/cache.ts#L91). |
-| Incomplete | Work | 3B Isolate cancellation and fallback | Missing: waiter cleanup and failure rules in [Rust loading](src/repo.rs#L316) and [JS loading](js/src/mount.ts#L442). |
-| Incomplete | Work | 3C Report residency | Missing: revised `PrefetchReport`, shared expectations and README migration example. |
-| Incomplete | Work | 3D Prioritize demand | Missing: cache admission order and [readahead store lookups](js/src/mount.ts#L480) with alias assertions. |
-| Incomplete | Test | 3T Exercise overlaps and eviction | Missing: duplicate-SHA fixture, deterministic races in both suites and a QuickJS `require` after prefetch. |
-| Incomplete | Gate | 3G One load and truthful readiness | Missing: matching counts, no stranded waiters and synchronous hits when `remaining` is zero. |
+| Complete | Work | 3A Unify SHA ownership | `BlobCache::claim` and `CacheState.claim` select a hit, waiter or owner under the shared cache. Prefetch deduplicates before dispatch. |
+| Complete | Work | 3B Isolate cancellation and fallback | Rust `Owner` and JS `LoadGroup` retain active readers through shared requests. Waiters retry foreign failures and owners preserve fallback claims. |
+| Complete | Work | 3C Report residency | Both `PrefetchReport` definitions, the READMEs and the shared spec now define `remaining` and counts by unique resident SHA. |
+| Complete | Work | 3D Prioritize demand | `load_owned` and `#owned` check persistent storage for neighbors and admit the requested blob last. The JS alias test inspects the outgoing query. |
+| Complete | Test | 3T Exercise overlaps and eviction | `duplicates.json`, `graphql.json`, `tests/repo.rs`, `js/test/loading.test.mjs` and the QuickJS `require()` test pass. |
+| Complete | Gate | 3G One load and truthful readiness | Both runners fetch the three aliases once and count 15 bytes. Capacity misses leave `remaining` positive. Both cancellation orders finish with one request. |
 
 ## Phase 4 · Bound listing and prefetch work on large repositories
 
@@ -121,11 +121,11 @@ Rust creates a task per file before taking a permit. In a Linux release build wi
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Work | 4A Reject incomplete listings | Missing: aligned validation in [TreeBuilder](src/tree.rs#L127) and [loadTree](js/src/mount.ts#L665), including flat truncation and child errors. |
-| Incomplete | Work | 4B Bound tree work | Missing: incremental [Rust indexing](src/repo.rs#L257) and a replacement for [JS child fan-out](js/src/mount.ts#L713). |
-| Incomplete | Work | 4C Bound Rust prefetch | Missing: directory intervals in [TreeBuilder::finish](src/tree.rs#L202) and bounded dispatch in [prefetch_inner](src/repo.rs#L464). |
-| Incomplete | Test | 4T Verify completeness and scaling | Missing: tree fault scenarios, queued-job counters and before/after measurements. |
-| Incomplete | Gate | 4G Complete tree with bounded jobs | Missing: unchanged valid listings, correct errors, worker limit and subtree visit assertions. |
+| Complete | Work | 4A Reject incomplete listings | Both tree clients validate flat truncation, object IDs and sizes. Child failures map to `EIO` in both mount algorithms. |
+| Complete | Work | 4B Bound tree work | Rust `list` folds results from a bounded `JoinSet`. JS `loadTree` bounds workers per listing wave and stops scheduling after failure. |
+| Complete | Work | 4C Bound Rust prefetch | `Tree::file_range` bounds the selection. `run_limited` caps pending Rust jobs for batches and singles. |
+| Complete | Test | 4T Verify completeness and scaling | `trees.json` covers truncation and child errors. The dispatch test counts 1 and 8 scheduled jobs before a completion across 50,000 inputs. |
+| Complete | Gate | 4G Complete tree with bounded jobs | Both runners pass deep and wide listings. The subtree test selects one file. In the 50,000-file release probe, 1 and 8 held requests added 88 and 100 KiB RSS respectively. |
 
 ## Phase 5 · Use the Rust host's async filesystem path
 

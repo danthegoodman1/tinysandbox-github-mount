@@ -185,9 +185,9 @@ test("prefetch fills from the blob store first", async () => {
   const stored = new Map();
   const blobStore = { get: (sha) => stored.get(sha), put: (sha, bytes) => void stored.set(sha, bytes) };
   const first = await openBasic({ token: TOKEN, graphql: false, blobStore });
-  assert.deepEqual(await first.vfs.prefetch({ path: "/src" }), { files: 2, bytes: 27, failed: 0 });
+  assert.deepEqual(await first.vfs.prefetch({ path: "/src" }), { files: 2, bytes: 27, failed: 0, remaining: 0 });
   const second = await openBasic({ token: TOKEN, graphql: false, blobStore });
-  assert.deepEqual(await second.vfs.prefetch({ path: "/src" }), { files: 2, bytes: 27, failed: 0 });
+  assert.deepEqual(await second.vfs.prefetch({ path: "/src" }), { files: 2, bytes: 27, failed: 0, remaining: 0 });
   assert.equal(second.github.counts.blob, 0);
 });
 

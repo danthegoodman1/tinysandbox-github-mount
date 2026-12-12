@@ -31,7 +31,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     // Optional: load small files ahead of time.
-    vfs.repo().prefetch(PrefetchOptions::default()).await?;
+    let report = vfs.repo().prefetch(PrefetchOptions::default()).await?;
+    println!("{} eligible blobs still absent from memory", report.remaining);
 
     let sandbox = Sandbox::builder().mount("repo", vfs).cwd("/repo").build();
     let result = sandbox.exec("grep -rn MountedVfs . | head").await;
@@ -48,6 +49,11 @@ Builder options cover GitHub Enterprise Server URLs, token providers for
 expiring App tokens, a shared `BlobCache`, a persistent `cache_dir`, an error
 hook, a custom HTTP `Transport`, and the readahead, range, and retry limits.
 [spec/README.md](spec/README.md) lists every option and default.
+
+`PrefetchReport` counts unique eligible SHAs. `files` and `bytes` now count
+newly resident blobs at completion. `failed` counts load errors. Check the
+new `remaining` field for all missing blobs, including evictions. Later
+reads can evict entries. Mounts sharing a cache also share in-flight loads.
 
 When seeding a cache directly, handle the result of `cache.insert(oid, bytes)?`.
 It now verifies the Git SHA and returns an integrity error on mismatch.

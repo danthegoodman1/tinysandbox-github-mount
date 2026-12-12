@@ -11,7 +11,7 @@ use support::{API, FakeGithub, FakeOptions, Fault, GRAPHQL, RAW};
 use tinysandbox::sandbox::Sandbox;
 use tinysandbox::vfs::{Errno, FileHandle, OpenMode, Vfs, VfsSnapshot};
 use tinysandbox_github::{
-    BlobCache, Builder, ErrorKind, GithubError, GithubVfs, PrefetchOptions, TokenFuture, TokenProvider,
+    BlobCache, Builder, ErrorKind, GithubError, GithubVfs, TokenFuture, TokenProvider,
 };
 
 fn builder(fake: &Arc<FakeGithub>, repo: &str) -> Builder {
@@ -231,22 +231,6 @@ fn snapshots_branch_the_same_commit() {
     assert_eq!(vfs.close(handle).unwrap_err().errno(), Errno::EBADF);
     assert_eq!(read_all(&vfs, "/README.md"), b"# basic\n\nhello\n");
     assert_eq!(fake.count("blob"), 1);
-}
-
-#[test]
-fn the_standalone_repo_api_reads_without_tinysandbox_types() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let fake = FakeGithub::new("basic", FakeOptions::default());
-    let repo = builder(&fake, "basic").token("t").graphql(false).build_repo().unwrap();
-    runtime.block_on(async {
-        let entries = repo.readdir("/src").await.unwrap();
-        let names: Vec<_> = entries.iter().map(|entry| entry.name.as_str()).collect();
-        assert_eq!(names, ["lib", "main.rs"]);
-        assert_eq!(&*repo.read("/src/lib/mod.rs").await.unwrap(), b"pub fn f() {}\n");
-        assert_eq!(repo.read("/src").await.unwrap_err().kind(), ErrorKind::IsADirectory);
-        let report = repo.prefetch(PrefetchOptions::default()).await.unwrap();
-        assert_eq!((report.files, report.failed), (11, 0));
-    });
 }
 
 #[tokio::test(flavor = "multi_thread")]

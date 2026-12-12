@@ -83,9 +83,10 @@ export class HttpClient {
       const header = headers.get("content-range");
       const match = header?.match(/^bytes (\d+)-(\d+)\/(\d+|\*)$/i);
       // Browser CORS filtering can hide a valid Content-Range.
-      if (bytes.length !== end - start || (!(header === null && type === "cors") &&
-          (!match || Number(match[1]) !== start || Number(match[2]) !== end - 1 ||
-            (match[3] !== "*" && Number(match[3]) !== file.len)))) {
+      const hidden = header === null && type === "cors";
+      const matches = match && Number(match[1]) === start && Number(match[2]) === end - 1
+        && (match[3] === "*" || Number(match[3]) === file.len);
+      if (bytes.length !== end - start || (!hidden && !matches)) {
         invalid("inconsistent partial response");
       }
       if (start !== 0 || end !== file.len) return bytes;
@@ -132,6 +133,7 @@ export class HttpClient {
         request.signal?.throwIfAborted();
         response = await options.fetch(request.url, init);
         bytes = new Uint8Array(await response.arrayBuffer());
+        request.signal?.throwIfAborted();
       } catch (error) {
         if (request.signal?.aborted) throw new GithubVfsError("EIO", `${label}: aborted`, { cause: error });
         if (attempt >= options.maxRetries) {

@@ -1,4 +1,4 @@
-import { cacheState, beginLoad, loadingOf, type BlobCache, type PendingLoad } from "./cache.js";
+import { cacheState, LoadGroup, type BlobCache, type PendingLoad } from "./cache.js";
 import { GithubVfsError, fail, readError } from "./errors.js";
 import { HttpClient } from "./http.js";
 import { resolveOptions, type GithubMountOptions, type ResolvedOptions } from "./options.js";
@@ -32,12 +32,14 @@ export interface PrefetchOptions {
 }
 
 export interface PrefetchReport {
-  /** Files newly cached. */
+  /** Unique eligible blobs newly resident in memory when the call finishes. */
   files: number;
   /** Bytes of those files. */
   bytes: number;
-  /** Files that failed to load; `onError` received each failure. */
+  /** Distinct blob loads that failed. Evictions alone do not count. */
   failed: number;
+  /** Eligible unique blobs absent from memory at return, including failures. */
+  remaining: number;
 }
 
 /** The context argument `@tinysandbox/js-runtime` passes to every Vfs method. */
@@ -118,11 +120,9 @@ function copyInto(bytes: Uint8Array, from: number, buffer: Uint8Array): number {
   return count;
 }
 
-/** True when a failure came from a cancelled request rather than from GitHub. */
-function isAbort(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  if (error.name === "AbortError" || error.name === "TimeoutError") return true;
-  return error instanceof GithubVfsError && (/: aborted/.test(error.message) || isAbort(error.cause));
+interface Member {
+  file: FileNode;
+  load: PendingLoad;
 }
 
 function readOnly(): never {
@@ -290,92 +290,100 @@ export class GithubMount {
    * failures count in `failed` instead of rejecting; an aborted signal rejects.
    */
   async prefetch(options: PrefetchOptions = {}): Promise<PrefetchReport> {
-    const node = this.#tree.lookup(pathComponents(options.path ?? "/"));
-    const maxFileBytes = Math.min(
-      options.maxFileBytes === undefined ? this.#options.batchMaxFileBytes : nonNegative(options.maxFileBytes, "maxFileBytes"),
-      this.#options.largeFileBytes,
-    );
     const signal = options.signal;
+    signal?.throwIfAborted();
+    const config = this.#options;
+    const node = this.#tree.lookup(pathComponents(options.path ?? "/"));
+    const max = Math.min(nonNegative(options.maxFileBytes ?? config.batchMaxFileBytes, "maxFileBytes"), config.largeFileBytes);
     const range = node.kind === "dir" ? this.#tree.files.slice(node.firstFile, node.endFile) : [node];
-    const seen = new Set<string>();
-    let candidates: FileNode[] = [];
-    for (const file of range) {
-      if (file.len === 0 || file.len > maxFileBytes || seen.has(file.sha)) continue;
-      if (this.cache.has(file.sha) || loadingOf(this.cache, file.sha)) continue;
-      seen.add(file.sha);
-      candidates.push(file);
-    }
-
-    const report: PrefetchReport = { files: 0, bytes: 0, failed: 0 };
-    const loaded = (file: FileNode) => {
-      report.files++;
-      report.bytes += file.len;
-    };
-
-    const store = this.#options.blobStore;
-    if (store) {
-      const missing: FileNode[] = [];
-      await forEachLimited(candidates, this.#options.concurrency, async (file) => {
-        const bytes = await this.#fromStore(file);
-        if (bytes) {
-          cacheState(this.cache).set(file.sha, bytes);
-          loaded(file);
-        } else missing.push(file);
-      });
-      const pending = new Set(missing);
-      candidates = candidates.filter((file) => pending.has(file));
-    }
-
+    const targets = new Map<string, { len: number; cached: boolean }>();
     const singles: FileNode[] = [];
-    const batchable: FileNode[] = [];
-    for (const file of candidates) (this.#batchable(file) ? batchable : singles).push(file);
-
     const batches: FileNode[][] = [];
-    let current: FileNode[] = [];
-    let currentBytes = 0;
-    for (const file of batchable) {
-      if (current.length > 0 && (current.length >= this.#options.graphqlBatchFiles || currentBytes + file.len > this.#options.graphqlBatchBytes)) {
-        batches.push(current);
-        current = [];
-        currentBytes = 0;
+    let batch: FileNode[] = [];
+    let total = 0;
+    for (const file of range) {
+      if (!file.len || file.len > max || targets.has(file.sha)) continue;
+      const cached = this.cache.has(file.sha);
+      targets.set(file.sha, { len: file.len, cached });
+      if (cached) continue;
+      if (!this.#batchable(file)) {
+        singles.push(file);
+        continue;
       }
-      current.push(file);
-      currentBytes += file.len;
+      if (batch.length && (batch.length >= config.graphqlBatchFiles || total + file.len > config.graphqlBatchBytes)) {
+        batches.push(batch);
+        batch = [];
+        total = 0;
+      }
+      batch.push(file);
+      total += file.len;
     }
-    if (current.length > 0) batches.push(current);
+    if (batch.length) batches.push(batch);
 
-    const fallback: FileNode[] = [];
-    await forEachLimited(batches, Math.min(2, this.#options.concurrency), async (batch) => {
-      const loads = batch.map((file) => beginLoad(this.cache, file.sha));
-      let results = new Map<string, Uint8Array>();
+    const fallback = new Set<Member>();
+    const waiting: Promise<void>[] = [];
+    const report = { files: 0, bytes: 0, failed: 0, remaining: 0 };
+    const attempt = async (work: () => Promise<unknown>) => {
       try {
-        results = await this.#graphqlFetch(batch, signal);
-      } finally {
-        for (const [index, file] of batch.entries()) {
-          const bytes = results.get(file.sha);
-          if (bytes) {
-            cacheState(this.cache).set(file.sha, bytes);
-            loaded(file);
-          } else fallback.push(file);
-          loads[index]!.resolve(bytes);
-        }
-      }
-      for (const file of batch) {
-        const bytes = results.get(file.sha);
-        if (bytes) await this.#toStore(file.sha, bytes);
-      }
-    });
-
-    fallback.sort((a, b) => a.order - b.order);
-    await forEachLimited([...singles, ...fallback], this.#options.concurrency, async (file) => {
-      try {
-        await this.#loadWith(file, signal, () => this.#fetchSingle(file, signal));
-        loaded(file);
-      } catch (error) {
-        if (signal?.aborted) throw error;
+        await work();
+      } catch {
+        signal?.throwIfAborted();
         report.failed++;
       }
-    });
+    };
+    try {
+      await forEachLimited(batches, Math.min(2, config.concurrency), async (files) => {
+        signal?.throwIfAborted();
+        const group = new LoadGroup();
+        const owned: Member[] = [];
+        for (const file of files) {
+          const claim = cacheState(this.cache).claim(file.sha, this, group);
+          if (claim.kind === "owner") owned.push({ file, load: claim.load });
+          if (claim.kind === "wait") {
+            // Subscribe now so cancellation of the first caller cannot discard
+            // a load we still need. Retry released claims after our own batches.
+            waiting.push(claim.load.wait(this, signal).then(
+              (bytes) => { if (!bytes) singles.push(file); },
+              () => { report.failed++; },
+            ));
+          }
+        }
+        if (!owned.length) return;
+        await group.join(signal, async () => {
+          try {
+            const { missing } = await this.#fetchBatch(owned, group.signal);
+            for (const member of missing) {
+              if (signal?.aborted) member.load.resolve();
+              else fallback.add(member);
+            }
+          } catch (error) {
+            for (const { load } of owned) load.reject(error);
+            throw error;
+          }
+        });
+      });
+
+      // Keep the claims through REST fallback. Resolve our own work before
+      // joining other prefetches, so overlapping batches cannot wait in a cycle.
+      const ordered = [...fallback].sort((a, b) => a.file.order - b.file.order);
+      await forEachLimited(ordered, config.concurrency, async (member) => {
+        signal?.throwIfAborted();
+        fallback.delete(member);
+        await attempt(() => this.#owned(member, signal, false, true));
+      });
+    } finally {
+      for (const { load } of fallback) load.resolve();
+    }
+    await Promise.all(waiting);
+    await forEachLimited(singles, config.concurrency, (file) => attempt(() => this.#loadSmall(file, signal, false)));
+    signal?.throwIfAborted();
+    for (const [sha, { len, cached }] of targets) {
+      if (!this.cache.has(sha)) report.remaining++;
+      else if (!cached) {
+        report.files++;
+        report.bytes += len;
+      }
+    }
     return report;
   }
 
@@ -437,86 +445,94 @@ export class GithubMount {
     return this.#useGraphql && file.len <= this.#options.batchMaxFileBytes && !this.#unbatchable.has(file.sha);
   }
 
-  /** Loads a small file through the cache, sharing in-flight loads of the same blob. */
-  #loadSmall(file: FileNode, signal: AbortSignal | undefined): Promise<Uint8Array> {
-    return this.#loadWith(file, signal, () => this.#fetchSmall(file, signal));
+  async #loadSmall(file: FileNode, signal?: AbortSignal, demand = true): Promise<Uint8Array> {
+    for (;;) {
+      signal?.throwIfAborted();
+      const claim = cacheState(this.cache).claim(file.sha, this, new LoadGroup());
+      if (claim.kind === "hit") return claim.bytes;
+      if (claim.kind === "owner") return this.#owned({ file, load: claim.load }, signal, demand);
+      const bytes = await claim.load.wait(this, signal);
+      if (bytes) return bytes;
+    }
   }
 
-  async #loadWith(file: FileNode, signal: AbortSignal | undefined, fetchBlob: () => Promise<Uint8Array>): Promise<Uint8Array> {
-    for (;;) {
-      const cached = cacheState(this.cache).get(file.sha);
-      if (cached !== undefined) return cached;
-      const pending = loadingOf(this.cache, file.sha);
-      if (pending !== undefined) {
-        try {
-          const bytes = await pending;
-          if (bytes !== undefined) return bytes;
-        } catch (error) {
-          // Another caller's cancellation does not cancel this read.
-          if (!isAbort(error) || signal?.aborted) throw error;
-        }
-        continue;
-      }
-      const load = beginLoad(this.cache, file.sha);
+  #owned({ file, load }: Member, caller: AbortSignal | undefined, demand: boolean, fallback = false): Promise<Uint8Array> {
+    const group = load.group;
+    return group.join(caller, async () => {
+      const signal = group.signal;
+      const extras: Member[] = [];
       try {
-        const bytes = await fetchBlob();
-        cacheState(this.cache).set(file.sha, bytes);
+        // Register speculative aliases before the first await.
+        const batch = demand && this.#batchable(file);
+        if (batch) {
+          const state = cacheState(this.cache);
+          let total = file.len;
+          for (let i = file.order + 1; i < this.#tree.files.length && extras.length < this.#options.readaheadFiles; i++) {
+            const next = this.#tree.files[i]!;
+            if (!next.len || next.len > this.#options.largeFileBytes || !this.#batchable(next)) continue;
+            if (state.has(next.sha) || state.loading(next.sha)) continue;
+            if (total + next.len > this.#options.readaheadBytes) break;
+            const claim = state.claim(next.sha, this, group);
+            if (claim.kind === "owner") {
+              extras.push({ file: next, load: claim.load });
+              total += next.len;
+            }
+          }
+        }
+        const stored = fallback ? undefined : await this.#fromStore(file);
+        signal.throwIfAborted();
+        if (stored) {
+          load.resolve(stored);
+          return stored;
+        }
+        if (batch) {
+          const { requested: bytes } = await this.#fetchBatch(extras, signal, file);
+          for (const extra of extras) extra.load.resolve();
+          extras.length = 0;
+          signal.throwIfAborted();
+          if (bytes) {
+            load.resolve(bytes);
+            return bytes;
+          }
+        }
+        signal.throwIfAborted();
+        const bytes = await this.#fetchSingle(file, signal);
+        signal.throwIfAborted();
         load.resolve(bytes);
         return bytes;
       } catch (error) {
         load.reject(error);
         throw error;
+      } finally {
+        for (const extra of extras) extra.load.resolve();
       }
-    }
+    });
   }
 
-  /**
-   * Fetches one small blob. Readahead blobs are claimed before the first
-   * await, so a read of one of them in the same tick waits for this batch.
-   */
-  #fetchSmall(file: FileNode, signal: AbortSignal | undefined): Promise<Uint8Array> {
-    const extras = this.#batchable(file) ? this.#readahead(file) : [];
-    const loads = extras.map((extra) => beginLoad(this.cache, extra.sha));
-    return this.#fetchSmallBatch(file, extras, loads, signal);
-  }
-
-  async #fetchSmallBatch(file: FileNode, extras: FileNode[], loads: PendingLoad[], signal: AbortSignal | undefined): Promise<Uint8Array> {
-    let results = new Map<string, Uint8Array>();
-    try {
-      const stored = await this.#fromStore(file);
-      if (stored) return stored;
-      if (this.#batchable(file)) results = await this.#graphqlFetch([file, ...extras], signal);
-    } finally {
-      for (const [index, extra] of extras.entries()) {
-        const bytes = results.get(extra.sha);
-        if (bytes) cacheState(this.cache).set(extra.sha, bytes);
-        loads[index]!.resolve(bytes);
-      }
+  /** Only network misses consume aliases. Publish neighbors before the requested body. */
+  async #fetchBatch(members: Member[], signal: AbortSignal, requested?: FileNode) {
+    const pending: Member[] = [];
+    for (const member of members) {
+      const stored = await this.#fromStore(member.file);
+      signal.throwIfAborted();
+      if (stored) member.load.resolve(stored);
+      else pending.push(member);
     }
-    for (const [sha, bytes] of results) await this.#toStore(sha, bytes);
-    const bytes = results.get(file.sha);
-    if (bytes) return bytes;
-    return this.#fetchSingle(file, signal);
-  }
-
-  /** Later files in mount order that join a batch for `file`. */
-  #readahead(file: FileNode): FileNode[] {
-    const options = this.#options;
-    const extras: FileNode[] = [];
-    if (options.readaheadFiles === 0) return extras;
-    const seen = new Set([file.sha]);
-    let total = file.len;
-    const files = this.#tree.files;
-    for (let index = file.order + 1; index < files.length && extras.length < options.readaheadFiles; index++) {
-      const next = files[index]!;
-      if (seen.has(next.sha) || next.len === 0 || next.len > options.largeFileBytes || !this.#batchable(next)) continue;
-      if (this.cache.has(next.sha) || loadingOf(this.cache, next.sha)) continue;
-      if (total + next.len > options.readaheadBytes) break;
-      seen.add(next.sha);
-      extras.push(next);
-      total += next.len;
+    const files = pending.map(({ file }) => file);
+    if (requested) files.unshift(requested);
+    const results = files.length ? await this.#graphqlFetch(files, signal) : new Map<string, Uint8Array>();
+    signal.throwIfAborted();
+    const missing: Member[] = [];
+    for (const member of pending) {
+      const bytes = results.get(member.file.sha);
+      if (bytes) member.load.resolve(bytes);
+      else missing.push(member);
     }
-    return extras;
+    for (const [sha, bytes] of results) {
+      signal.throwIfAborted();
+      await this.#toStore(sha, bytes);
+    }
+    return { missing, requested: requested && results.get(requested.sha) };
   }
 
   /** Sends one GraphQL batch and returns the verified bodies. Never rejects. */
@@ -566,6 +582,7 @@ export class GithubMount {
   /** One REST or raw request for a whole blob, verified against its SHA. */
   async #fetchSingle(file: FileNode, signal: AbortSignal | undefined): Promise<Uint8Array> {
     const bytes = await this.#bodyRequest(file, undefined, signal);
+    signal?.throwIfAborted();
     await this.#toStore(file.sha, bytes);
     return bytes;
   }

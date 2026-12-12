@@ -37,7 +37,7 @@ async function openApp() {
 
 test("js-runtime requires prefetched modules and awaits uncached reads", async () => {
   const { github, mount } = await openApp();
-  assert.deepEqual(await mount.prefetch({ path: "/app/lib" }), { files: 1, bytes: 31, failed: 0 });
+  assert.deepEqual(await mount.prefetch({ path: "/app/lib" }), { files: 1, bytes: 31, failed: 0, remaining: 0 });
   const result = await engine.runFile("/app/index.js", { vfs: mount.runtimeVfs(), cwd: "/app" });
   assert.equal(result.stderr, "");
   assert.equal(result.exitCode, 0);

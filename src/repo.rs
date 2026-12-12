@@ -3,10 +3,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
-use crate::cache::{BlobCache, DiskCache};
+use crate::cache::{BlobCache, Claim, DiskCache, Owner, Waiter};
 use crate::client::{Client, GraphqlBlob, TreeEntry};
 use crate::config::{Builder, Config};
 use crate::error::{ErrorKind, GithubError, GithubResult};
@@ -63,20 +62,20 @@ impl Default for PrefetchOptions {
 /// Outcome of [`GithubRepo::prefetch`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrefetchReport {
-    /// Files newly cached.
+    /// Distinct eligible blobs newly resident when the call finishes.
     pub files: u64,
-    /// Bytes newly cached.
+    /// Total bytes of those newly resident blobs.
     pub bytes: u64,
-    /// Files that failed to load; the error hook received each failure.
+    /// Distinct blob loads that failed. Evictions alone do not count.
     pub failed: u64,
+    /// Eligible unique blobs absent from memory when prefetch finished.
+    pub remaining: u64,
 }
 
 pub(crate) struct Mounted {
     pub commit: String,
     pub tree: Tree,
 }
-
-type Slot = Option<GithubResult<Arc<[u8]>>>;
 
 struct Inner {
     config: Arc<Config>,
@@ -86,7 +85,6 @@ struct Inner {
     mounted: OnceLock<Arc<Mounted>>,
     /// Serializes mounting and remembers permanent mount failures.
     mounting: tokio::sync::Mutex<Option<GithubError>>,
-    loading: Mutex<HashMap<Oid, watch::Receiver<Slot>>>,
     /// Blobs GraphQL returned as binary, truncated, or unverifiable.
     unbatchable: Mutex<HashSet<Oid>>,
 }
@@ -116,7 +114,6 @@ impl GithubRepo {
                 disk,
                 mounted: OnceLock::new(),
                 mounting: tokio::sync::Mutex::new(None),
-                loading: Mutex::new(HashMap::new()),
                 unbatchable: Mutex::new(HashSet::new()),
             }),
         }
@@ -126,8 +123,15 @@ impl GithubRepo {
     /// the next call; a missing repository, ref, or subdirectory, or rejected
     /// credentials, keep failing without new requests.
     pub async fn connect(&self) -> GithubResult<()> {
-        let this = self.clone();
-        runtime::spawn(async move { this.mounted().await.map(drop) }).await
+        self.ready().await.map(drop)
+    }
+
+    pub(crate) async fn ready(&self) -> GithubResult<Arc<Mounted>> {
+        if let Some(mounted) = self.mounted_now() {
+            return Ok(mounted);
+        }
+        let repo = self.clone();
+        runtime::spawn(async move { repo.mounted().await }).await
     }
 
     /// The resolved commit SHA, once mounted.
@@ -142,41 +146,27 @@ impl GithubRepo {
 
     /// Returns metadata for a mount path such as `/src/main.rs`.
     pub async fn stat(&self, path: &str) -> GithubResult<Metadata> {
-        let this = self.clone();
-        let path = path.to_owned();
-        runtime::spawn(async move {
-            let mounted = this.mounted().await?;
-            Ok(mounted.metadata(mounted.lookup(&path)?))
-        })
-        .await
+        let mounted = self.ready().await?;
+        Ok(mounted.metadata(mounted.lookup(path)?))
     }
 
     /// Lists a directory in byte order of names.
     pub async fn readdir(&self, path: &str) -> GithubResult<Vec<Entry>> {
-        let this = self.clone();
-        let path = path.to_owned();
-        runtime::spawn(async move {
-            let mounted = this.mounted().await?;
-            mounted.readdir(&path)
-        })
-        .await
+        self.ready().await?.readdir(path)
     }
 
     /// Reads a whole file. Small files come from and enter the cache.
     pub async fn read(&self, path: &str) -> GithubResult<Arc<[u8]>> {
-        let this = self.clone();
-        let path = path.to_owned();
+        let mounted = self.ready().await?;
+        let index = mounted.file_index(path)?;
+        if mounted.tree.files()[index].len <= self.inner.config.large_file_bytes {
+            return self.load(&mounted, index).await;
+        }
+        let repo = self.clone();
         runtime::spawn(async move {
-            let mounted = this.mounted().await?;
-            let index = mounted.file_index(&path)?;
             let file = &mounted.tree.files()[index];
-            if file.len <= this.inner.config.large_file_bytes {
-                this.load(&mounted, index).await
-            } else {
-                Ok(this.inner.client.content(&mounted.commit, file, None).await?.into())
-            }
-        })
-        .await
+            Ok(repo.inner.client.content(&mounted.commit, file, None).await?.into())
+        }).await
     }
 
     /// Loads files ahead of reads so later reads answer from memory.
@@ -185,7 +175,6 @@ impl GithubRepo {
         runtime::spawn(async move { this.prefetch_inner(options).await }).await
     }
 
-    #[cfg(feature = "tinysandbox")]
     pub(crate) fn mounted_now(&self) -> Option<Arc<Mounted>> {
         self.inner.mounted.get().cloned()
     }
@@ -286,113 +275,111 @@ impl GithubRepo {
         Ok((client.tree(treeish, false).await?.entries, true))
     }
 
-    /// Returns a small file's whole body, loading it once across callers.
+    /// Load a single body. Demand reads can claim the following files for
+    /// readahead. Prefetch singles have already had their GraphQL chance.
     pub(crate) async fn load(&self, mounted: &Arc<Mounted>, index: usize) -> GithubResult<Arc<[u8]>> {
+        self.load_one(mounted, index, true).await
+    }
+
+    async fn load_one(&self, mounted: &Arc<Mounted>, index: usize, demand: bool) -> GithubResult<Arc<[u8]>> {
         let file = &mounted.tree.files()[index];
         if file.len == 0 {
             return Ok(Arc::from(&[][..]));
         }
         loop {
-            if let Some(data) = self.inner.cache.get(&file.oid) {
-                return Ok(data);
-            }
-            match self.claim(file.oid) {
-                Claim::Wait(mut receiver) => {
-                    if let Ok(slot) = receiver.wait_for(Option::is_some).await {
-                        return slot.clone().expect("waited for a value");
+            match self.cache().claim(file.oid, &self.inner.config) {
+                Claim::Hit(data) => return Ok(data),
+                Claim::Wait(waiter) => {
+                    if let Some(result) = waiter.wait(&self.inner.config).await {
+                        return result;
                     }
-                    // The loader gave up without a result; load it here.
                 }
-                Claim::Owner(guard) => return self.load_owned(mounted, index, guard).await,
+                Claim::Owner(owner) => {
+                    return self.load_owned(mounted, index, owner, demand).await;
+                }
             }
         }
     }
 
-    async fn load_owned(&self, mounted: &Arc<Mounted>, index: usize, guard: LoadGuard) -> GithubResult<Arc<[u8]>> {
-        let file = &mounted.tree.files()[index];
-        if let Some(data) = self.load_from_disk(file) {
-            guard.finish(Ok(Arc::clone(&data)));
-            return Ok(data);
-        }
-        if self.batchable(file)
-            && let Some(data) = self.load_batch(mounted, index).await {
-                guard.finish(Ok(Arc::clone(&data)));
-                return Ok(data);
-            }
-        let result = self.fetch_whole(mounted, file).await;
-        guard.finish(result.clone());
-        result
-    }
-
-    /// Sends the GraphQL batch for a read miss. Returns the requested body
-    /// when the batch fetched it.
-    async fn load_batch(&self, mounted: &Arc<Mounted>, index: usize) -> Option<Arc<[u8]>> {
+    async fn load_owned(&self, mounted: &Arc<Mounted>, index: usize, owner: Owner, demand: bool) -> GithubResult<Arc<[u8]>> {
         let config = &self.inner.config;
         let files = mounted.tree.files();
         let requested = &files[index];
-        let mut members = Vec::new();
-        let mut total = requested.len;
-        for candidate in &files[index + 1..] {
-            if members.len() >= config.readahead_files {
-                break;
+        let batch = demand && self.batchable(requested);
+        let mut owners = vec![owner];
+        let mut indices = vec![index];
+        if batch {
+            let mut total = requested.len;
+            for (next, file) in files.iter().enumerate().skip(index + 1) {
+                if indices.len() > config.readahead_files { break; }
+                if file.len == 0 || file.len > config.large_file_bytes || !self.batchable(file) {
+                    continue;
+                }
+                let Claim::Owner(extra) = self.cache().claim(file.oid, config) else { continue };
+                if file.len > config.readahead_bytes.saturating_sub(total) { break; }
+                total += file.len;
+                owners.push(extra);
+                indices.push(next);
             }
-            if candidate.len == 0
-                || candidate.len > config.large_file_bytes
-                || candidate.oid == requested.oid
-                || !self.batchable(candidate)
-                || self.inner.cache.contains(&candidate.oid)
-                || self.is_loading(candidate.oid)
-            {
-                continue;
-            }
-            if self.load_from_disk(candidate).is_some() {
-                continue;
-            }
-            if total + candidate.len > config.readahead_bytes {
-                break;
-            }
-            let Some(guard) = self.claim_new(candidate.oid) else {
-                continue;
-            };
-            total += candidate.len;
-            members.push(guard);
         }
 
-        let oids: Vec<Oid> = std::iter::once(requested.oid)
-            .chain(members.iter().map(|guard| guard.oid))
-            .collect();
-        let Ok(results) = self.inner.client.graphql_blobs(&oids).await else {
-            return None;
-        };
-        let mut results = results.into_iter();
-        let first = self.accept_graphql(requested.oid, results.next()?);
-        for (guard, result) in members.into_iter().zip(results) {
-            if let Some(data) = self.accept_graphql(guard.oid, result) {
-                guard.finish(Ok(data));
-            }
-        }
-        first
+        let this = self.clone();
+        let mounted = mounted.clone();
+        Owner::run(owners, move |publishers| async move {
+            let mut members = indices.into_iter().zip(publishers);
+            let (_, main) = members.next().expect("requested file");
+            let file = &mounted.tree.files()[index];
+            let result = if let Some(data) = this.load_from_disk(file).await {
+                Ok(data)
+            } else {
+                let mut fetched = None;
+                if batch {
+                    let mut extras = Vec::new();
+                    for (next, extra) in members {
+                        if let Some(bytes) = this.load_from_disk(&mounted.tree.files()[next]).await {
+                            extra.finish(Ok(bytes));
+                        } else {
+                            extras.push((next, extra));
+                        }
+                    }
+                    let oids: Vec<_> = std::iter::once(file.oid)
+                        .chain(extras.iter().map(|(_, p)| p.oid)).collect();
+                    if let Ok(results) = this.inner.client.graphql_blobs(&oids).await {
+                        let mut results = results.into_iter();
+                        let first = results.next().expect("requested result");
+                        for ((next, extra), reply) in extras.into_iter().zip(results) {
+                            if let Some(data) = this.accept_graphql(&mounted.tree.files()[next], reply).await {
+                                extra.finish(Ok(data));
+                            }
+                        }
+                        // Admit the demand read last so speculative data cannot evict it.
+                        fetched = this.accept_graphql(file, first).await;
+                    }
+                }
+                match fetched {
+                    Some(data) => Ok(data),
+                    None => this.fetch_whole(&mounted, file).await,
+                }
+            };
+            main.finish(result.clone());
+            result
+        }).await?
     }
 
-    fn accept_graphql(&self, oid: Oid, result: GraphqlBlob) -> Option<Arc<[u8]>> {
+    async fn accept_graphql(&self, file: &FileInfo, result: GraphqlBlob) -> Option<Arc<[u8]>> {
         match result {
-            GraphqlBlob::Text(bytes) => Some(self.store(oid, bytes)),
-            GraphqlBlob::Ineligible => {
-                self.inner
-                    .unbatchable
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(oid);
+            GraphqlBlob::Text(bytes) if bytes.len() as u64 == file.len => Some(self.store(file.oid, bytes).await),
+            GraphqlBlob::Text(_) | GraphqlBlob::Ineligible => {
+                self.inner.unbatchable.lock().unwrap_or_else(PoisonError::into_inner).insert(file.oid);
                 None
             }
             GraphqlBlob::Missing => None,
         }
     }
 
-    /// One request for a whole blob, checked against its SHA.
     async fn fetch_whole(&self, mounted: &Mounted, file: &FileInfo) -> GithubResult<Arc<[u8]>> {
         let data = self.inner.client.content(&mounted.commit, file, None).await?;
-        Ok(self.store(file.oid, data))
+        Ok(self.store(file.oid, data).await)
     }
 
     #[cfg(feature = "tinysandbox")]
@@ -404,141 +391,124 @@ impl GithubRepo {
         let mounted = self.mounted().await?;
         let config = &self.inner.config;
         let range = mounted.tree.file_range(mounted.lookup(&options.path)?);
-        let max = options
-            .max_file_bytes
-            .unwrap_or(config.batch_max_file_bytes)
-            .min(config.large_file_bytes);
-
-        let mut report = PrefetchReport::default();
-        let mut candidates = Vec::new();
-        for index in range {
-            let file = &mounted.tree.files()[index];
-            if file.len == 0 || file.len > max || self.inner.cache.contains(&file.oid) {
-                continue;
-            }
-            if self.load_from_disk(file).is_some() {
-                report.files += 1;
-                report.bytes += file.len;
-                continue;
-            }
-            candidates.push(index);
-        }
-
+        let files = mounted.tree.files();
+        let max = options.max_file_bytes.unwrap_or(config.batch_max_file_bytes).min(config.large_file_bytes);
+        let mut targets = HashMap::new();
         let mut singles = Vec::new();
-        if config.uses_graphql() {
-            let mut batches: Vec<Vec<usize>> = Vec::new();
-            let mut total = 0;
-            for &index in &candidates {
-                let file = &mounted.tree.files()[index];
-                if !self.batchable(file) {
-                    singles.push(index);
-                    continue;
-                }
-                let start_new = match batches.last() {
-                    None => true,
-                    Some(batch) => {
-                        batch.len() >= config.graphql_batch_files
-                            || total + file.len > config.graphql_batch_bytes
-                    }
-                };
-                if start_new {
-                    batches.push(Vec::new());
-                    total = 0;
-                }
-                batches.last_mut().expect("a batch exists").push(index);
-                total += file.len;
+        let mut batches = Vec::new();
+        let mut batch = Vec::new();
+        let mut total = 0;
+        for index in range {
+            let file = &files[index];
+            if file.len == 0 || file.len > max || targets.contains_key(&file.oid) {
+                continue;
             }
-            let mut tasks = JoinSet::new();
-            let permits = Arc::new(Semaphore::new(config.concurrency.min(2)));
-            for batch in batches {
-                let this = self.clone();
-                let mounted = Arc::clone(&mounted);
-                let permits = Arc::clone(&permits);
-                tasks.spawn(async move {
-                    let _permit = permits.acquire().await.expect("semaphore stays open");
-                    this.prefetch_batch(&mounted, batch).await
-                });
+            let cached = self.cache().contains(&file.oid);
+            targets.insert(file.oid, (file.len, cached));
+            if cached { continue; }
+            if !self.batchable(file) {
+                singles.push(index);
+                continue;
             }
-            let mut fallback = Vec::new();
-            while let Some(joined) = tasks.join_next().await {
-                let (loaded, missed) = joined.map_err(|err| {
-                    GithubError::new(ErrorKind::Transport, format!("prefetch task failed: {err}"))
-                })?;
-                report.files += loaded.0;
-                report.bytes += loaded.1;
-                fallback.extend(missed);
+            if !batch.is_empty() && (batch.len() >= config.graphql_batch_files
+                || file.len > config.graphql_batch_bytes.saturating_sub(total)) {
+                batches.push(std::mem::take(&mut batch));
+                total = 0;
             }
-            fallback.sort_unstable();
-            singles.extend(fallback);
-        } else {
-            singles = candidates;
+            batch.push(index);
+            total += file.len;
+        }
+        if !batch.is_empty() { batches.push(batch); }
+
+        // Drain our own fallback work before joining another prefetch. Two
+        // overlapping prefetches must never wait for one another's batches.
+        let mut fallback = Vec::new();
+        let mut waiting = Vec::new();
+        let mut failed = 0;
+        run_limited(batches, config.concurrency.min(2), |batch| {
+            let repo = self.clone();
+            let mounted = mounted.clone();
+            async move { repo.prefetch_batch(&mounted, batch).await }
+        }, |(misses, waits)| {
+            fallback.extend(misses);
+            waiting.extend(waits);
+        }).await?;
+
+        fallback.sort_unstable_by_key(|(index, _)| *index);
+        run_limited(fallback, config.concurrency, |(index, owner)| {
+            let repo = self.clone();
+            let mounted = mounted.clone();
+            async move { Ok(repo.load_owned(&mounted, index, owner, false).await.is_err()) }
+        }, |error| failed += u64::from(error)).await?;
+
+        run_limited(singles, config.concurrency, |index| {
+            let repo = self.clone();
+            let mounted = mounted.clone();
+            async move { Ok(repo.load_one(&mounted, index, false).await.is_err()) }
+        }, |error| failed += u64::from(error)).await?;
+        for (index, waiter) in waiting {
+            let result = match waiter.wait(config).await {
+                Some(result) => result,
+                None => self.load_one(&mounted, index, false).await,
+            };
+            failed += u64::from(result.is_err());
         }
 
-        let mut tasks = JoinSet::new();
-        let permits = Arc::new(Semaphore::new(config.concurrency));
-        for index in singles {
-            let this = self.clone();
-            let mounted = Arc::clone(&mounted);
-            let permits = Arc::clone(&permits);
-            tasks.spawn(async move {
-                let _permit = permits.acquire().await.expect("semaphore stays open");
-                let file = &mounted.tree.files()[index];
-                if this.inner.cache.contains(&file.oid) {
-                    return None;
-                }
-                let guard = match this.claim(file.oid) {
-                    Claim::Owner(guard) => guard,
-                    Claim::Wait(_) => return None,
-                };
-                let result = this.fetch_whole(&mounted, file).await;
-                let ok = result.is_ok();
-                guard.finish(result);
-                Some((ok, file.len))
-            });
-        }
-        while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok(Some((true, len))) => {
-                    report.files += 1;
-                    report.bytes += len;
-                }
-                Ok(Some((false, _))) | Err(_) => report.failed += 1,
-                Ok(None) => {}
+        let mut report = PrefetchReport { failed, ..Default::default() };
+        for (oid, (len, was_cached)) in targets {
+            if !self.cache().contains(&oid) {
+                report.remaining += 1;
+            } else if !was_cached {
+                report.files += 1;
+                report.bytes += len;
             }
         }
         Ok(report)
     }
 
-    /// Loads one prefetch batch. Returns `(files, bytes)` loaded and the
-    /// files left for single requests.
-    async fn prefetch_batch(&self, mounted: &Mounted, batch: Vec<usize>) -> ((u64, u64), Vec<usize>) {
-        let files = mounted.tree.files();
-        let mut members = Vec::new();
+    async fn prefetch_batch(&self, mounted: &Arc<Mounted>, batch: Vec<usize>)
+        -> GithubResult<(Vec<(usize, Owner)>, Vec<(usize, Waiter)>)> {
+        let mut owners = Vec::new();
+        let mut indices = Vec::new();
+        let mut waiting = Vec::new();
         for index in batch {
-            if let Some(guard) = self.claim_new(files[index].oid) {
-                members.push((index, guard));
-            }
-        }
-        if members.is_empty() {
-            return ((0, 0), Vec::new());
-        }
-        let oids: Vec<Oid> = members.iter().map(|(_, guard)| guard.oid).collect();
-        let Ok(results) = self.inner.client.graphql_blobs(&oids).await else {
-            return ((0, 0), members.into_iter().map(|(index, _)| index).collect());
-        };
-        let mut loaded = (0, 0);
-        let mut missed = Vec::new();
-        for ((index, guard), result) in members.into_iter().zip(results) {
-            match self.accept_graphql(guard.oid, result) {
-                Some(data) => {
-                    loaded.0 += 1;
-                    loaded.1 += data.len() as u64;
-                    guard.finish(Ok(data));
+            let file = &mounted.tree.files()[index];
+            match self.cache().claim(file.oid, &self.inner.config) {
+                Claim::Hit(_) => {}
+                Claim::Wait(waiter) => waiting.push((index, waiter)),
+                Claim::Owner(owner) => {
+                    indices.push(index);
+                    owners.push(owner);
                 }
-                None => missed.push(index),
             }
         }
-        (loaded, missed)
+        if owners.is_empty() { return Ok((vec![], waiting)); }
+        let this = self.clone();
+        let mounted = mounted.clone();
+        let missed = Owner::run(owners, move |publishers| async move {
+            let mut members = Vec::new();
+            for (index, publisher) in indices.into_iter().zip(publishers) {
+                if let Some(data) = this.load_from_disk(&mounted.tree.files()[index]).await {
+                    publisher.finish(Ok(data));
+                } else {
+                    members.push((index, publisher));
+                }
+            }
+            if members.is_empty() { return Vec::new(); }
+            let oids: Vec<_> = members.iter().map(|(_, p)| p.oid).collect();
+            let mut results = this.inner.client.graphql_blobs(&oids).await.unwrap_or_default().into_iter();
+            let mut missed = Vec::new();
+            for (index, publisher) in members {
+                let reply = results.next().unwrap_or(GraphqlBlob::Missing);
+                if let Some(data) = this.accept_graphql(&mounted.tree.files()[index], reply).await {
+                    publisher.finish(Ok(data));
+                } else if let Some(owner) = publisher.fallback() {
+                    missed.push((index, owner));
+                }
+            }
+            missed
+        }).await?;
+        Ok((missed, waiting))
     }
 
     fn batchable(&self, file: &FileInfo) -> bool {
@@ -553,87 +523,46 @@ impl GithubRepo {
                 .contains(&file.oid)
     }
 
-    fn store(&self, oid: Oid, data: Vec<u8>) -> Arc<[u8]> {
-        if let Some(disk) = &self.inner.disk {
-            disk.put(&oid, &data);
-        }
+    async fn store(&self, oid: Oid, data: Vec<u8>) -> Arc<[u8]> {
         let data: Arc<[u8]> = data.into();
-        self.inner.cache.insert_verified(oid, Arc::clone(&data));
+        if let Some(disk) = &self.inner.disk {
+            disk.put(oid, data.clone()).await;
+        }
+        self.cache().insert_verified(oid, data.clone());
         data
     }
 
-    fn load_from_disk(&self, file: &FileInfo) -> Option<Arc<[u8]>> {
-        let data: Arc<[u8]> = self.inner.disk.as_ref()?.get(&file.oid)?.into();
-        self.inner.cache.insert_verified(file.oid, Arc::clone(&data));
+    async fn load_from_disk(&self, file: &FileInfo) -> Option<Arc<[u8]>> {
+        let disk = self.inner.disk.as_ref()?;
+        let data: Arc<[u8]> = disk.get(file.oid).await?.into();
+        if data.len() as u64 != file.len { return None; }
+        self.cache().insert_verified(file.oid, data.clone());
         Some(data)
     }
-
-    fn is_loading(&self, oid: Oid) -> bool {
-        self.inner
-            .loading
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(&oid)
-    }
-
-    fn claim(&self, oid: Oid) -> Claim {
-        let mut loading = self.inner.loading.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(receiver) = loading.get(&oid) {
-            return Claim::Wait(receiver.clone());
-        }
-        let (sender, receiver) = watch::channel(None);
-        loading.insert(oid, receiver);
-        Claim::Owner(LoadGuard {
-            repo: self.clone(),
-            oid,
-            sender: Some(sender),
-        })
-    }
-
-    fn claim_new(&self, oid: Oid) -> Option<LoadGuard> {
-        match self.claim(oid) {
-            Claim::Owner(guard) => Some(guard),
-            Claim::Wait(_) => None,
-        }
-    }
-
-    fn release(&self, oid: Oid) {
-        self.inner
-            .loading
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&oid);
-    }
 }
 
-enum Claim {
-    Owner(LoadGuard),
-    Wait(watch::Receiver<Slot>),
-}
-
-/// Ownership of one in-flight load. Dropping it unfinished lets waiters load
-/// the blob themselves.
-struct LoadGuard {
-    repo: GithubRepo,
-    oid: Oid,
-    sender: Option<watch::Sender<Slot>>,
-}
-
-impl LoadGuard {
-    fn finish(mut self, result: GithubResult<Arc<[u8]>>) {
-        self.repo.release(self.oid);
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send(Some(result));
+/// Backpressure at dispatch keeps both live tasks and uncollected results bounded.
+async fn run_limited<I, T, F>(
+    items: Vec<I>,
+    limit: usize,
+    mut start: impl FnMut(I) -> F,
+    mut collect: impl FnMut(T),
+) -> GithubResult<()>
+where
+    F: Future<Output = GithubResult<T>> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut jobs = JoinSet::new();
+    for item in items {
+        if jobs.len() == limit {
+            collect(jobs.join_next().await.unwrap().map_err(runtime::join_error)??);
         }
+        jobs.spawn(start(item));
     }
-}
-
-impl Drop for LoadGuard {
-    fn drop(&mut self) {
-        if self.sender.take().is_some() {
-            self.repo.release(self.oid);
-        }
+    while let Some(result) = jobs.join_next().await {
+        collect(result.map_err(runtime::join_error)??);
     }
+    Ok(())
 }
 
 impl Mounted {
@@ -710,4 +639,54 @@ pub(crate) fn normalize(path: &str) -> GithubResult<Vec<&str>> {
         }
     }
     Ok(components)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GithubRepo, TreeBuilder, TreeEntry, run_limited};
+    use crate::Oid;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Semaphore;
+
+    #[test]
+    fn prefetch_ranges_visit_only_the_selected_files() {
+        let repo = GithubRepo::builder("fixture", "basic").build_repo().unwrap();
+        let mut tree = TreeBuilder::new();
+        for path in ["z", "src/sub/file", "src/main", "a"] {
+            tree.add(&repo.inner.config, "", &TreeEntry {
+                path: path.into(), mode: "100644".into(), kind: "blob".into(),
+                sha: Oid::for_blob(b"x"), size: Some(1),
+            }, false);
+        }
+        let tree = tree.finish();
+        let selected = |path: &[&str]| tree.file_range(tree.lookup(path).unwrap());
+        assert_eq!(selected(&[]), 0..4);
+        assert_eq!(selected(&["src"]), 1..3);
+        assert_eq!(selected(&["src", "sub"]), 2..3);
+        assert_eq!(selected(&["src", "sub", "file"]), 2..3);
+    }
+
+    #[tokio::test]
+    async fn dispatch_bounds_jobs_before_the_first_completion() {
+        for limit in [1, 8] {
+            let started = AtomicUsize::new(0);
+            let release = Arc::new(Semaphore::new(0));
+            let jobs = run_limited((0..50_000).collect(), limit, |_| {
+                started.fetch_add(1, Ordering::Relaxed);
+                let release = release.clone();
+                async move {
+                    let _permit = release.acquire().await.unwrap();
+                    Ok(())
+                }
+            }, |_| {});
+            tokio::pin!(jobs);
+            tokio::select! {
+                biased;
+                _ = &mut jobs => panic!("jobs completed before release"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(started.load(Ordering::Relaxed), limit);
+        }
+    }
 }
