@@ -176,7 +176,7 @@ JS reads the response body [outside the retry handler](js/src/http.ts#L98). A fi
 
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
-| Incomplete | Work | 6A Include the body in a transport attempt | Missing: stream handling in `js/src/http.ts` with abort and validation exclusions. |
-| Incomplete | Work | 6B Align delay selection | Missing: header validity checks in JS `requestedDelay` and reset handling for Rust 5xx retries. |
-| Incomplete | Test | 6T Match failure behavior | Missing: interrupted transport, abort and shared delay-ceiling cases. |
-| Incomplete | Gate | 6G Enforce the same budget | Missing: one request for an excessive wait, two for a recovered transfer and no abort retry. |
+| Complete | Work | 6A Include the body in a transport attempt | `HttpClient.#send` reads the body in the transport attempt and checks abort before fetch. |
+| Complete | Work | 6B Align delay selection | `requestedDelay` validates the reset header and `retry_delay` honors it on every retryable status. |
+| Complete | Test | 6T Match failure behavior | `spec/scenarios/failures.json`, `interrupted_transfer_retries_once_without_reporting_failure` and the disconnected-body test in `js/test/mount.test.mjs`. |
+| Complete | Gate | 6G Enforce the same budget | Both scenario runners passed the single-request delay limits. The transport tests confirmed recovery in two attempts and no retried abort. |

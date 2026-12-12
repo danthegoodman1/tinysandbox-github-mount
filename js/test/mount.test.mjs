@@ -281,3 +281,29 @@ test("sandboxVfs answers request objects", async () => {
   sandbox.close({ handle });
   assert.throws(() => sandbox.close({ handle }), { code: "EBADF" });
 });
+
+test("a disconnected response body retries, but abort during backoff stops the transfer", async () => {
+  for (const abort of [false, true]) {
+    const fake = fakeFor("basic");
+    const controller = new AbortController();
+    const errors = [];
+    let attempts = 0;
+    const mount = await GithubMount.open({
+      ...scenarioOptions("basic", {}, fake),
+      retryBaseDelayMs: abort ? 1000 : 0,
+      onError: (e) => errors.push(e),
+      fetch(url, init) {
+        if (url.includes("raw.github.test") && ++attempts === 1) {
+          if (abort) setImmediate(() => controller.abort());
+          return new Response(new ReadableStream({ start(c) { c.error(new Error("stream closed")); } }));
+        }
+        return fake.fetch(url, init);
+      },
+    });
+    const read = mount.readAt(mount.open("/README.md"), 0, new Uint8Array(15), controller.signal);
+    if (abort) await assert.rejects(read, { code: "EIO" });
+    else assert.equal(await read, 15);
+    assert.equal(attempts, abort ? 1 : 2);
+    assert.equal(errors.length, abort ? 1 : 0);
+  }
+});

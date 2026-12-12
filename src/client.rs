@@ -381,10 +381,9 @@ fn add_range(request: &mut HttpRequest, range: Option<Range>) {
 
 /// Returns the wait before retrying, or `None` when the response is final.
 fn retry_delay(response: &HttpResponse, retry: u32, base: Duration) -> Option<Duration> {
-    let rate_limit = match response.status {
-        500 | 502 | 503 | 504 => false,
-        429 => true,
-        403 if is_rate_limit(response) => true,
+    match response.status {
+        429 | 500 | 502 | 503 | 504 => {}
+        403 if is_rate_limit(response) => {}
         _ => return None,
     };
     if let Some(seconds) = response
@@ -393,7 +392,7 @@ fn retry_delay(response: &HttpResponse, retry: u32, base: Duration) -> Option<Du
     {
         return Some(Duration::from_secs(seconds));
     }
-    if rate_limit && response.header("x-ratelimit-remaining").map(str::trim) == Some("0")
+    if response.header("x-ratelimit-remaining").map(str::trim) == Some("0")
         && let Some(reset) = response
             .header("x-ratelimit-reset")
             .and_then(|value| value.trim().parse::<u64>().ok())

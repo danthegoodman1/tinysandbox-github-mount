@@ -36,8 +36,8 @@ function requestedDelay(headers: Headers): number | undefined {
     if (Number.isFinite(date)) return Math.max(0, date - Date.now());
   }
   if (headers.get("x-ratelimit-remaining") === "0") {
-    const reset = Number(headers.get("x-ratelimit-reset"));
-    if (Number.isFinite(reset)) return Math.max(0, reset * 1000 - Date.now());
+    const reset = headers.get("x-ratelimit-reset");
+    if (reset && /^\d+$/.test(reset)) return Math.max(0, Number(reset) * 1000 - Date.now());
   }
   return undefined;
 }
@@ -97,11 +97,14 @@ export class HttpClient {
 
     for (let attempt = 0; ; attempt++) {
       let response: Response;
+      let bytes: Uint8Array;
       try {
         const init: RequestInit = { method, headers };
         if (request.body !== undefined) init.body = request.body;
         if (request.signal !== undefined) init.signal = request.signal;
+        request.signal?.throwIfAborted();
         response = await options.fetch(request.url, init);
+        bytes = new Uint8Array(await response.arrayBuffer());
       } catch (error) {
         if (request.signal?.aborted) throw new GithubVfsError("EIO", `${label}: aborted`, { cause: error });
         if (attempt >= options.maxRetries) {
@@ -111,7 +114,6 @@ export class HttpClient {
         continue;
       }
 
-      const bytes = new Uint8Array(await response.arrayBuffer());
       if (response.status >= 200 && response.status < 300) {
         return { status: response.status, headers: response.headers, bytes };
       }

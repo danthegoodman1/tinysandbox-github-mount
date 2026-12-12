@@ -86,5 +86,25 @@
     "fake": { "faults": [{ "kind": "tree", "status": 500, "times": 10 }] },
     "mount": { "token": "test-token", "maxRetries": 1 },
     "open": { "error": "EIO" }
+  },
+  {
+    "name": "an exhausted quota without a reset uses the normal backoff",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "blob", "status": 403, "headers": { "x-ratelimit-remaining": "0" } }] },
+    "mount": { "token": "test-token", "graphql": false, "retryBaseDelayMs": 10, "maxRetryDelayMs": 1 },
+    "steps": [
+      { "op": "read", "path": "/README.md", "error": "EIO" },
+      { "op": "requests", "expect": { "blob": 1 } }
+    ]
+  },
+  {
+    "name": "a retryable 503 respects the quota reset ceiling",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "raw", "status": 503, "headers": { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "4102444800" } }] },
+    "mount": {},
+    "steps": [
+      { "op": "read", "path": "/README.md", "error": "EIO" },
+      { "op": "requests", "expect": { "raw": 1 } }
+    ]
   }
 ]
