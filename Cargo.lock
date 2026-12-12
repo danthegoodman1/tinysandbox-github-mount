@@ -1665,9 +1665,9 @@ dependencies = [
 
 [[package]]
 name = "tinysandbox"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f585bda63b61de04b316129b4762053c4bbe4842dac2124fe7e31e99c17893c"
+checksum = "f0636f66690efc54c874e35f10991c126fd709b4d06acace5cce1a5d5036f558"
 dependencies = [
  "libc",
  "regex",
