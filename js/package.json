@@ -20,8 +20,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p test/node/tsconfig.json && tsc -p test/dom/tsconfig.json",
-    "test": "npm run build && npm run typecheck && node --test test/*.test.mjs",
+    "typecheck": "npm run build && tsc -p test/node/tsconfig.json && tsc -p test/dom/tsconfig.json",
+    "test": "npm run typecheck && node --test test/*.test.mjs",
     "test:live": "TINYSANDBOX_GITHUB_LIVE=1 node --test test/live.test.mjs"
   },
   "keywords": [
