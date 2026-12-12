@@ -77,6 +77,8 @@ A blob counts as fetched only when `text` is non-null, `isBinary` and
    list each child tree by SHA with `?recursive=1`, applying this step again
    to any child that truncates. Children are listed in readdir order, at most
    `concurrency` at a time; counts do not depend on concurrency.
+   A truncated non-recursive listing, invalid object ID or missing blob size
+   fails the mount with `EIO`. Stop scheduling siblings on failure.
 3. **Index.** Map entries by mode:
 
    | Mode | Entry |
@@ -199,6 +201,7 @@ Each test suite serves the fixtures through an in-process fake transport.
   `fake.graphqlTextLimit` bytes (default 512,000) at a character boundary.
 - `fake.private: true`: requests without `Authorization` return `404`.
   `fake.token`: an `Authorization` header with any other token returns `401`.
+- `fake.childTreeStatus` returns that status for child listings by SHA.
 - `fake.faults`: a list of `{ kind, status, times, headers?, body? }`. A
   request takes the first fault of its kind with `times` left, decrements it,
   and receives that response instead. Every request, faulted or not, counts
@@ -225,7 +228,7 @@ Each test suite serves the fixtures through an in-process fake transport.
   set.
 - The runner opens the mount eagerly (`GithubVfs::connect`,
   `GithubMount.open`). `open.error` expects that to fail; steps run only when
-  it succeeds.
+  it succeeds. `open.requests` can assert request counts on failure.
 
 Steps (`error` expects that errno instead of `expect`):
 

@@ -1,6 +1,6 @@
 //! Mount state, blob loading, readahead, and prefetch.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tokio::sync::{Semaphore, watch};
@@ -231,7 +231,7 @@ impl GithubRepo {
         } else {
             self.inner.client.resolve(&config.git_ref).await?
         };
-        let listings = self
+        let tree = self
             .list(self.inner.client.root_treeish(&commit))
             .await
             .map_err(|error| match (error.kind(), &config.subdir) {
@@ -241,74 +241,48 @@ impl GithubRepo {
                 }
                 _ => error,
             })?;
-        let mut builder = TreeBuilder::new();
-        for (prefix, entries) in &listings {
-            for entry in entries {
-                builder.add(config, prefix, entry);
-            }
-        }
-        Ok(Mounted {
-            commit,
-            tree: builder.finish(),
-        })
+        Ok(Mounted { commit, tree })
     }
 
-    /// Lists the mount root, splitting truncated recursive listings into
-    /// child listings. Returns `(prefix, entries)` pairs.
-    async fn list(&self, root: String) -> GithubResult<Vec<(String, Vec<TreeEntry>)>> {
-        let permits = Arc::new(Semaphore::new(self.inner.config.concurrency));
-        let mut listings = Vec::new();
-        let mut wave = vec![(root, String::new(), true)];
-        while !wave.is_empty() {
-            let mut tasks = JoinSet::new();
-            for (treeish, prefix, is_root) in wave.drain(..) {
+    /// Only the active frontier owns tasks. Fold each result into the index
+    /// immediately, retaining just the prefix and SHA for pending children.
+    async fn list(&self, root: String) -> GithubResult<Tree> {
+        let mut builder = TreeBuilder::new();
+        let mut pending = VecDeque::from([(root, String::new())]);
+        let mut jobs = JoinSet::new();
+        loop {
+            while jobs.len() < self.inner.config.concurrency {
+                let Some((treeish, prefix)) = pending.pop_front() else { break };
                 let this = self.clone();
-                let permits = Arc::clone(&permits);
-                tasks.spawn(async move {
-                    let result = this.list_one(&treeish, &permits).await;
-                    (prefix, is_root, result)
+                jobs.spawn(async move {
+                    let result = this.list_one(&treeish).await;
+                    (prefix, result)
                 });
             }
-            let mut next = Vec::new();
-            while let Some(joined) = tasks.join_next().await {
-                let (prefix, is_root, result) = joined.map_err(|err| {
-                    GithubError::new(ErrorKind::Transport, format!("listing task failed: {err}"))
-                })?;
-                let (entries, split) = match result {
-                    Ok(listed) => listed,
-                    Err(error) if !is_root => {
-                        // A child tree named by its SHA must exist.
-                        return Err(GithubError::new(ErrorKind::InvalidResponse, error.message().to_owned()));
-                    }
-                    Err(error) => return Err(error),
-                };
-                if split {
-                    let mut children: Vec<&TreeEntry> =
-                        entries.iter().filter(|entry| entry.kind == "tree").collect();
-                    children.sort_by(|a, b| a.path.cmp(&b.path));
-                    for child in children {
-                        next.push((child.sha.clone(), format!("{prefix}{}/", child.path), false));
-                    }
+            let Some(joined) = jobs.join_next().await else { break };
+            let (prefix, result) = joined.map_err(|e| GithubError::new(
+                ErrorKind::Transport, format!("listing task failed: {e}")))?;
+            let (mut entries, flat) = result.map_err(|e| {
+                if prefix.is_empty() { e }
+                else { GithubError::new(ErrorKind::InvalidResponse, e.to_string()) }
+            })?;
+            if flat { entries.sort_by(|a, b| a.path.cmp(&b.path)); }
+            for entry in entries {
+                if builder.add(&self.inner.config, &prefix, &entry, flat) && flat {
+                    pending.push_back((entry.sha.to_hex(), format!("{prefix}{}/", entry.path)));
                 }
-                listings.push((prefix, entries));
             }
-            wave = next;
         }
-        Ok(listings)
+        Ok(builder.finish())
     }
 
-    /// Lists one tree. Returns its entries and whether the recursive listing
-    /// truncated, in which case the entries are the direct children only.
-    async fn list_one(&self, treeish: &str, permits: &Semaphore) -> GithubResult<(Vec<TreeEntry>, bool)> {
+    async fn list_one(&self, treeish: &str) -> GithubResult<(Vec<TreeEntry>, bool)> {
         let client = &self.inner.client;
-        let recursive = {
-            let _permit = permits.acquire().await.expect("semaphore stays open");
-            client.tree(treeish, true).await?
-        };
+        let recursive = client.tree(treeish, true).await?;
         if !recursive.truncated {
             return Ok((recursive.entries, false));
         }
-        let _permit = permits.acquire().await.expect("semaphore stays open");
+        drop(recursive);
         Ok((client.tree(treeish, false).await?.entries, true))
     }
 
@@ -429,17 +403,7 @@ impl GithubRepo {
     async fn prefetch_inner(&self, options: PrefetchOptions) -> GithubResult<PrefetchReport> {
         let mounted = self.mounted().await?;
         let config = &self.inner.config;
-        let components = normalize(&options.path)?;
-        let found = mounted.tree.lookup(&components)?;
-        let prefix = match found {
-            Found::File(index) => mounted.tree.files()[index].path.to_string(),
-            Found::Dir(_) if components.is_empty() => String::new(),
-            Found::Dir(_) => format!("{}/", components.join("/")),
-        };
-        let under = |file: &FileInfo| match found {
-            Found::File(_) => *file.path == *prefix,
-            Found::Dir(_) => file.path.starts_with(&prefix),
-        };
+        let range = mounted.tree.file_range(mounted.lookup(&options.path)?);
         let max = options
             .max_file_bytes
             .unwrap_or(config.batch_max_file_bytes)
@@ -447,8 +411,9 @@ impl GithubRepo {
 
         let mut report = PrefetchReport::default();
         let mut candidates = Vec::new();
-        for (index, file) in mounted.tree.files().iter().enumerate() {
-            if !under(file) || file.len == 0 || file.len > max || self.inner.cache.contains(&file.oid) {
+        for index in range {
+            let file = &mounted.tree.files()[index];
+            if file.len == 0 || file.len > max || self.inner.cache.contains(&file.oid) {
                 continue;
             }
             if self.load_from_disk(file).is_some() {

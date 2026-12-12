@@ -185,7 +185,10 @@ export function createFakeGithub({ fixture, name, fake = {}, apiBaseUrl = API_BA
       const path = colon === -1 ? [] : decodeSegments(route.rest.slice(colon + 1)).filter((part) => part !== "");
       let treeSha;
       if (fixture.commits[objectSha]) treeSha = fixture.commits[objectSha].tree;
-      else if (fixture.trees[objectSha] && colon === -1) treeSha = objectSha;
+      else if (fixture.trees[objectSha] && colon === -1) {
+        if (fake.childTreeStatus) return respond(fake.childTreeStatus, "child tree fault");
+        treeSha = objectSha;
+      }
       else return notFound();
       const entry = walk(treeSha, path);
       if (!entry) return notFound();

@@ -2,8 +2,8 @@ import { cacheState, beginLoad, loadingOf, type BlobCache, type PendingLoad } fr
 import { GithubVfsError, fail, readError } from "./errors.js";
 import { HttpClient } from "./http.js";
 import { resolveOptions, type GithubMountOptions, type ResolvedOptions } from "./options.js";
-import { TreeIndex, validName, type FileNode, type TreeEntry } from "./tree.js";
-import { Semaphore, compareUtf8, encodeSegments, forEachLimited, gitBlobSha, isPromiseLike, pathComponents, utf8 } from "./util.js";
+import { TreeIndex, type FileNode, type TreeEntry } from "./tree.js";
+import { compareUtf8, encodeSegments, forEachLimited, gitBlobSha, isPromiseLike, pathComponents, utf8 } from "./util.js";
 
 export interface FileStat {
   fileType: "file" | "directory";
@@ -654,23 +654,25 @@ async function resolveCommit(options: ResolvedOptions, http: HttpClient, signal:
 }
 
 async function loadTree(options: ResolvedOptions, http: HttpClient, index: TreeIndex, commit: string, signal: AbortSignal | undefined): Promise<void> {
-  const limit = new Semaphore(options.concurrency);
   const isSubdir = options.subdir.length > 0;
   const rootTreeish = isSubdir ? `${commit}:${encodeSegments(options.subdir)}` : commit;
 
   const list = async (treeish: string, recursive: boolean, isRoot: boolean): Promise<TreeListing> => {
     let response;
     try {
-      response = await limit.run(() => http.send({
+      response = await http.send({
         kind: "tree",
         url: `${repoUrl(options)}/git/trees/${treeish}${recursive ? "?recursive=1" : ""}`,
         headers: { Accept: "application/vnd.github+json" },
         signal,
-      }));
+      });
     } catch (error) {
       if (error instanceof GithubVfsError && isRoot && (error.status === 404 || error.status === 422)) {
         const code = error.status === 422 && isSubdir ? "ENOTDIR" : "ENOENT";
         throw new GithubVfsError(code, error.message, { status: error.status, cause: error });
+      }
+      if (!isRoot && error instanceof GithubVfsError) {
+        throw new GithubVfsError("EIO", error.message, { status: error.status, cause: error });
       }
       throw error;
     }
@@ -682,27 +684,36 @@ async function loadTree(options: ResolvedOptions, http: HttpClient, index: TreeI
     }
     const listing = json as { truncated?: unknown; tree?: unknown };
     if (!listing || !Array.isArray(listing.tree)) throw new GithubVfsError("EIO", `tree ${treeish}: response has no tree`);
+    if ((!recursive && listing.truncated) || (listing.truncated !== undefined && typeof listing.truncated !== "boolean")) {
+      throw new GithubVfsError("EIO", `tree ${treeish}: incomplete listing`);
+    }
     for (const entry of listing.tree as TreeEntry[]) {
-      if (!entry || typeof entry.path !== "string" || typeof entry.mode !== "string" || typeof entry.type !== "string" || typeof entry.sha !== "string") {
+      if (!entry || typeof entry.path !== "string" || typeof entry.mode !== "string" || typeof entry.type !== "string" || typeof entry.sha !== "string"
+          || !SHA.test(entry.sha) || (entry.type === "blob" && (!Number.isSafeInteger(entry.size) || entry.size! < 0))) {
         throw new GithubVfsError("EIO", `tree ${treeish}: malformed entry`);
       }
     }
     return { truncated: listing.truncated === true, tree: listing.tree as TreeEntry[] };
   };
 
-  const listInto = async (treeish: string, prefix: string[], isRoot: boolean): Promise<void> => {
-    const recursive = await list(treeish, true, isRoot);
-    if (!recursive.truncated) {
-      for (const entry of recursive.tree) index.add([...prefix, ...entry.path.split("/")], entry);
-      return;
-    }
-    const flat = await list(treeish, false, isRoot);
-    for (const entry of flat.tree) index.add([...prefix, entry.path], entry);
-    const children = flat.tree
-      .filter((entry) => entry.type === "tree" && validName(entry.path))
-      .sort((a, b) => compareUtf8(a.path, b.path));
-    await Promise.all(children.map((child) => listInto(child.sha, [...prefix, child.path], false)));
-  };
-
-  await listInto(rootTreeish, [], true);
+  type Job = { treeish: string; prefix: string[] };
+  let pending: Job[] = [{ treeish: rootTreeish, prefix: [] }];
+  while (pending.length) {
+    const next: Job[] = [];
+    await forEachLimited(pending, options.concurrency, async ({ treeish, prefix }) => {
+      const isRoot = prefix.length === 0;
+      let listing = await list(treeish, true, isRoot);
+      if (!listing.truncated) {
+        for (const entry of listing.tree) index.add([...prefix, ...entry.path.split("/")], entry);
+        return;
+      }
+      listing = await list(treeish, false, isRoot);
+      listing.tree.sort((a, b) => compareUtf8(a.path, b.path));
+      for (const entry of listing.tree) {
+        const path = [...prefix, entry.path];
+        if (index.add(path, entry)) next.push({ treeish: entry.sha, prefix: path });
+      }
+    });
+    pending = next;
+  }
 }

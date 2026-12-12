@@ -45,9 +45,15 @@ pub(crate) struct TreeEntry {
     pub mode: String,
     #[serde(rename = "type")]
     pub kind: String,
-    pub sha: String,
+    #[serde(deserialize_with = "deserialize_oid")]
+    pub sha: Oid,
     #[serde(default)]
     pub size: Option<u64>,
+}
+
+fn deserialize_oid<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Oid, D::Error> {
+    let hex = <&str>::deserialize(deserializer)?;
+    Oid::from_hex(hex).ok_or_else(|| serde::de::Error::custom("invalid tree object ID"))
 }
 
 #[derive(Deserialize)]
@@ -166,6 +172,12 @@ impl Client {
                         format!("tree {treeish}: malformed listing: {err}"),
                     ))
                 })?;
+                if (!recursive && json.truncated)
+                    || json.tree.iter().any(|e| e.kind == "blob" && e.size.is_none())
+                {
+                    return Err(self.fail(GithubError::new(ErrorKind::InvalidResponse,
+                        format!("tree {treeish}: incomplete listing"))));
+                }
                 Ok(TreeListing {
                     truncated: json.truncated,
                     entries: json.tree,

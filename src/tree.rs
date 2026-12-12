@@ -24,7 +24,7 @@ pub(crate) struct FileInfo {
 
 pub(crate) enum Node {
     File { name: Box<str>, index: usize },
-    Dir { name: Box<str>, children: Vec<NodeId> },
+    Dir { name: Box<str>, children: Vec<NodeId>, files: std::ops::Range<usize> },
 }
 
 impl Node {
@@ -53,6 +53,16 @@ impl Tree {
 
     pub fn files(&self) -> &[FileInfo] {
         &self.files
+    }
+
+    pub fn file_range(&self, found: Found) -> std::ops::Range<usize> {
+        match found {
+            Found::File(i) => i..i + 1,
+            Found::Dir(id) => match &self.nodes[id] {
+                Node::Dir { files, .. } => files.clone(),
+                Node::File { .. } => unreachable!("directory id"),
+            }
+        }
     }
 
     pub fn node(&self, id: NodeId) -> &Node {
@@ -124,7 +134,7 @@ impl TreeBuilder {
 
     /// Adds one listing entry; `prefix` is the listed tree's mount-relative
     /// path with a trailing slash, or empty for the root.
-    pub fn add(&mut self, config: &Config, prefix: &str, entry: &TreeEntry) {
+    pub fn add(&mut self, config: &Config, prefix: &str, entry: &TreeEntry, flat: bool) -> bool {
         let path = format!("{prefix}{}", entry.path);
         let components: Vec<&str> = path.split('/').collect();
         let skip = |reason: &str| {
@@ -132,7 +142,11 @@ impl TreeBuilder {
                 ErrorKind::UnsupportedEntry,
                 format!("skipped {path:?}: {reason}"),
             ));
+            false
         };
+        if flat && entry.path.contains('/') {
+            return skip("invalid flat name");
+        }
         if components.iter().any(|c| c.is_empty() || *c == "." || *c == ".." || c.contains('\0')) {
             return skip("the name cannot be a sandbox path component");
         }
@@ -140,8 +154,8 @@ impl TreeBuilder {
             return skip("the path is too deep");
         }
         let is_file = match (entry.kind.as_str(), entry.mode.as_str()) {
-            ("blob", mode) if mode.starts_with("100") || mode == "120000" => true,
-            ("tree", _) | ("commit", "160000") => false,
+            ("blob", "100644" | "100755" | "120000") => true,
+            ("tree", "040000" | "40000") | ("commit", "160000") => false,
             (kind, mode) => return skip(&format!("unsupported entry type {kind} {mode}")),
         };
         let (parent_path, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
@@ -149,14 +163,10 @@ impl TreeBuilder {
             return skip("a parent path is a file");
         };
         if is_file {
-            let Some(oid) = Oid::from_hex(&entry.sha) else {
-                return skip("the blob SHA is malformed");
-            };
-            let Some(len) = entry.size else {
-                return skip("the listing has no size");
-            };
+            let oid = entry.sha;
+            let len = entry.size.expect("validated blob");
             if self.dirs.contains_key(&path) || self.files.contains_key(&path) {
-                return;
+                return false;
             }
             let id = self.push(Building::File {
                 name: name.into(),
@@ -166,8 +176,9 @@ impl TreeBuilder {
             self.attach(parent, id);
             self.files.insert(path, id);
         } else if self.ensure_dir(&path).is_none() {
-            skip("a file has the same path");
+            return skip("a file has the same path");
         }
+        entry.kind == "tree"
     }
 
     fn push(&mut self, node: Building) -> NodeId {
@@ -229,6 +240,7 @@ impl TreeBuilder {
                 Building::Dir { name, mut children } => {
                     out.push(Node::Dir {
                         name: name.clone(),
+                        files: files.len()..files.len(),
                         children: Vec::new(),
                     });
                     children.sort_by(|a, b| node_name(nodes, *a).cmp(node_name(nodes, *b)));
@@ -241,7 +253,8 @@ impl TreeBuilder {
                         .into_iter()
                         .map(|child| visit(child, &child_prefix, nodes, out, files))
                         .collect();
-                    if let Node::Dir { children, .. } = &mut out[slot] {
+                    if let Node::Dir { children, files: span, .. } = &mut out[slot] {
+                        span.end = files.len();
                         *children = ids;
                     }
                 }

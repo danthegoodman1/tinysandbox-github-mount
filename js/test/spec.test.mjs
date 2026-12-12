@@ -126,6 +126,7 @@ for (const { file, scenarios } of loadScenarioFiles()) {
         const options = scenarioOptions(scenario.fixture, scenario.mount ?? {}, fake);
         if (scenario.open?.error) {
           await expectErrno(() => GithubMount.open(options), scenario.open.error, "open");
+          for (const [kind, count] of Object.entries(scenario.open.requests ?? {})) assert.equal(fake.counts[kind], count);
           return;
         }
         const mount = await GithubMount.open(options);
