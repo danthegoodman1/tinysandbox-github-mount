@@ -111,6 +111,7 @@ interface TreeListing {
 }
 
 const SHA = /^[0-9a-f]{40}$/;
+const EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
 const BLOB_FIELDS = "... on Blob { oid byteSize isBinary isTruncated text }";
 
 function copyInto(bytes: Uint8Array, from: number, buffer: Uint8Array): number {
@@ -256,11 +257,13 @@ export class GithubMount {
 
     const bytes = state.bytes ?? cacheState(this.cache).get(file.sha);
     if (bytes !== undefined) {
+      this.#checkSize(file.sha, file.len, bytes.length);
       state.bytes = bytes;
       return copyInto(bytes, offset, buffer);
     }
     return this.#loadSmall(file, signal).then(
       (loaded) => {
+        this.#checkSize(file.sha, file.len, loaded.length);
         state.bytes = loaded;
         return copyInto(loaded, offset, buffer);
       },
@@ -302,7 +305,12 @@ export class GithubMount {
     let batch: FileNode[] = [];
     let total = 0;
     for (const file of range) {
-      if (!file.len || file.len > max || targets.has(file.sha)) continue;
+      if (!file.len || file.len > max) continue;
+      const previous = targets.get(file.sha);
+      if (previous) {
+        this.#checkSize(file.sha, file.len, previous.len);
+        continue;
+      }
       const cached = this.cache.has(file.sha);
       targets.set(file.sha, { len: file.len, cached });
       if (cached) continue;
@@ -378,8 +386,13 @@ export class GithubMount {
     await forEachLimited(singles, config.concurrency, (file) => attempt(() => this.#loadSmall(file, signal, false)));
     signal?.throwIfAborted();
     for (const [sha, { len, cached }] of targets) {
-      if (!this.cache.has(sha)) report.remaining++;
-      else if (!cached) {
+      const size = cacheState(this.cache).lengthOf(sha);
+      if (size === undefined) {
+        report.remaining++;
+        continue;
+      }
+      this.#checkSize(sha, len, size);
+      if (!cached) {
         report.files++;
         report.bytes += len;
       }
@@ -436,6 +449,14 @@ export class GithubMount {
   }
 
   // ---- Loading ------------------------------------------------------------
+
+  // A cached or shared body may come from another tree.
+  #checkSize(sha: string, expected: number, actual: number): void {
+    if (expected === actual) return;
+    const error = new GithubVfsError("EIO", `conflicting sizes for blob ${sha}`);
+    this.#report(error);
+    throw error;
+  }
 
   get #useGraphql(): boolean {
     return this.#options.graphql && this.#http.hasToken;
@@ -706,8 +727,12 @@ async function loadTree(options: ResolvedOptions, http: HttpClient, index: TreeI
     }
     for (const entry of listing.tree as TreeEntry[]) {
       if (!entry || typeof entry.path !== "string" || typeof entry.mode !== "string" || typeof entry.type !== "string" || typeof entry.sha !== "string"
-          || !SHA.test(entry.sha) || (entry.type === "blob" && (!Number.isSafeInteger(entry.size) || entry.size! < 0))) {
+          || !SHA.test(entry.sha)) {
         throw new GithubVfsError("EIO", `tree ${treeish}: malformed entry`);
+      }
+      if (entry.type === "blob" && (!Number.isSafeInteger(entry.size) || entry.size! < 0
+          || (entry.size === 0 && entry.sha !== EMPTY_BLOB))) {
+        throw new GithubVfsError("EIO", `tree ${treeish}: invalid blob size`);
       }
     }
     return { truncated: listing.truncated === true, tree: listing.tree as TreeEntry[] };

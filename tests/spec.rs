@@ -168,10 +168,13 @@ fn run(runtime: &tokio::runtime::Runtime, scenario: &Value) -> Result<(), String
                     prefetch.path = path.to_owned();
                 }
                 prefetch.max_file_bytes = options["maxFileBytes"].as_u64();
-                let report = runtime
+                runtime
                     .block_on(vfs.repo().prefetch(prefetch))
-                    .map_err(|error| context(format!("prefetch failed: {error}")))?;
-                Ok(serde_json::json!({ "files": report.files, "bytes": report.bytes, "failed": report.failed, "remaining": report.remaining }))
+                    .map_err(VfsError::from)
+                    .map(|report| serde_json::json!({
+                        "files": report.files, "bytes": report.bytes,
+                        "failed": report.failed, "remaining": report.remaining,
+                    }))
             }
             "requests" => {
                 for (kind, expected) in step["expect"].as_object().expect("expect") {

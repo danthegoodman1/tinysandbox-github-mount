@@ -67,6 +67,12 @@
     "open": { "error": "EIO" }
   },
   {
+    "name": "a zero size with a nonempty blob SHA fails the mount",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "tree", "status": 200, "body": "{\"tree\":[{\"path\":\"f\",\"type\":\"blob\",\"size\":0,\"mode\":\"100644\",\"sha\":\"63ae2bacac182057dc92e2f8fed0db51c380773b\"}]}" }] },
+    "open": { "error": "EIO" }
+  },
+  {
     "name": "a malformed object id fails the mount",
     "fixture": "basic",
     "fake": { "faults": [{ "kind": "tree", "status": 200, "body": "{\"tree\":[{\"path\":\"dir\",\"type\":\"tree\",\"mode\":\"040000\",\"sha\":\"bad\"}]}" }] },

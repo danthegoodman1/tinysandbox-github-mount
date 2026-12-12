@@ -113,5 +113,18 @@
       { "op": "readAt", "path": "/README.md", "offset": 9, "length": 5, "expect": { "utf8": "hello" } },
       { "op": "requests", "expect": { "blob": 3, "graphql": 0 } }
     ]
+  },
+  {
+    "name": "a cached SHA cannot override a contradictory tree size",
+    "fixture": "basic",
+    "fake": { "faults": [{ "kind": "tree", "status": 200, "body": "{\"tree\":[{\"path\":\"README.md\",\"type\":\"blob\",\"mode\":\"100644\",\"sha\":\"63ae2bacac182057dc92e2f8fed0db51c380773b\",\"size\":15},{\"path\":\"wrong.txt\",\"type\":\"blob\",\"mode\":\"100644\",\"sha\":\"63ae2bacac182057dc92e2f8fed0db51c380773b\",\"size\":10}]}" }] },
+    "steps": [
+      { "op": "readAt", "path": "/README.md", "offset": 0, "length": 1, "expect": { "utf8": "#" } },
+      { "op": "readAt", "path": "/wrong.txt", "offset": 0, "length": 1, "error": "EIO" },
+      { "op": "prefetch", "options": { "path": "/wrong.txt" }, "error": "EIO" },
+      { "op": "prefetch", "error": "EIO" },
+      { "op": "readAt", "path": "/README.md", "offset": 0, "length": 1, "expect": { "utf8": "#" } },
+      { "op": "requests", "expect": { "raw": 1 } }
+    ]
   }
 ]

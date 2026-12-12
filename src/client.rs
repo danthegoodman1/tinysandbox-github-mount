@@ -173,7 +173,13 @@ impl Client {
                     ))
                 })?;
                 if (!recursive && json.truncated)
-                    || json.tree.iter().any(|e| e.kind == "blob" && e.size.is_none())
+                    || json.tree.iter().any(|e| {
+                        e.kind == "blob" && match e.size {
+                            None => true,
+                            Some(0) => e.sha != Oid::for_blob(b""),
+                            Some(_) => false,
+                        }
+                    })
                 {
                     return Err(self.fail(GithubError::new(ErrorKind::InvalidResponse,
                         format!("tree {treeish}: incomplete listing"))));

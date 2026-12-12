@@ -57,6 +57,29 @@ impl BlobCache {
             .contains_key(oid)
     }
 
+    /// Take one snapshot so concurrent eviction cannot make two blobs
+    /// appear resident together when there is only room for one.
+    pub(crate) fn prefetch_report(
+        &self,
+        targets: &HashMap<Oid, (u64, bool)>,
+        failed: u64,
+    ) -> GithubResult<crate::PrefetchReport> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut report = crate::PrefetchReport { failed, ..Default::default() };
+        for (oid, &(len, was_cached)) in targets {
+            match state.entries.get(oid) {
+                None => report.remaining += 1,
+                Some(entry) if entry.data.len() as u64 != len => return Err(size_error(*oid)),
+                Some(_) if !was_cached => {
+                    report.files += 1;
+                    report.bytes += len;
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(report)
+    }
+
     /// Caches a body, evicting least recently used entries to fit. A body
     /// larger than the whole cache is not kept.
     pub fn insert(&self, oid: Oid, data: Arc<[u8]>) -> GithubResult<()> {
@@ -116,6 +139,10 @@ impl BlobCache {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+pub(crate) fn size_error(oid: Oid) -> GithubError {
+    GithubError::new(ErrorKind::InvalidResponse, format!("conflicting sizes for blob {oid}"))
 }
 
 impl State {

@@ -40,8 +40,8 @@ With a 100-byte large-file threshold and a 10-byte chunk, both implementations r
 | --- | --- | --- | --- |
 | Complete | Work | 1A Validate ranges and whole reads | `Client::content`, `HttpClient.content` and `GithubRepo::read` validate spans, size and complete bodies. |
 | Complete | Work | 1B Protect verified cache entries | `BlobCache::insert`, async `BlobCache.set`, internal borrowing and store copies. Both READMEs describe migration. |
-| Complete | Test | 1T Cover wire faults and aliases | `reads.json`, `tests/repo.rs`, `tests/vfs.rs` and `js/test/mount.test.mjs` cover corruption, CORS, aliasing and retrying a handle. |
-| Complete | Gate | 1G Correct bytes or EIO | Both scenario runners preserved valid range counts and rejected malformed responses. The same-handle tests passed in Rust and JS. |
+| Complete | Test | 1T Cover wire faults and aliases | `reads.json`, `tests/repo.rs`, `tests/vfs.rs` and `js/test/mount.test.mjs` cover corruption, contradictory cached sizes, CORS, aliasing and retrying a handle. |
+| Complete | Gate | 1G Correct bytes or EIO | Both runners passed 64 scenarios, preserved valid range counts and rejected malformed responses. The same-handle tests passed in Rust and JS. |
 
 ## Phase 2 · Make the published adapters type-check
 
@@ -62,7 +62,7 @@ A strict consumer of the packed JS library failed with `TS2322` at `vfs: mount.s
 | Complete | Scope | 2A Refresh host baseline | [Cargo.lock](Cargo.lock) and [npm lock](js/package-lock.json) resolve Rust and Node 0.9.1 and js-runtime 0.4.1. The baseline used the original ranges. Phase 5 raises the Rust minimum. |
 | Complete | Test | 2B Verify updated hosts | Rust tests and Clippy passed in both feature modes. Node 20 and 24 each passed 70 offline tests. Both languages replayed 49 scenarios and passed the separate anonymous live smoke tests. |
 | Complete | Work | 2C Align the Node result type | `SandboxBytes` in `js/src/mount.ts` resolves the consumer’s Buffer type with a Uint8Array fallback. |
-| Complete | Test | 2T Compile consumer examples | `js/test/node/consumer.ts` and `js/test/dom/consumer.ts` compile the emitted package via `npm run typecheck`. |
+| Complete | Test | 2T Compile consumer examples | `js/test/node/consumer.ts` and `js/test/dom/consumer.ts` compile the emitted package via `npm run typecheck` from a clean install. |
 | Complete | Gate | 2G Ship compatible declarations | `npm test` passed both consumer projects and `js/test/hosts.test.mjs` on Node 20 and 24. |
 
 ## Phase 3 · Coordinate reads, readahead and prefetch by SHA

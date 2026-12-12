@@ -124,7 +124,9 @@ Mount failures map to errno:
 **Mount order** is a depth-first pre-order walk that visits each directory's
 children in readdir order. Readahead and prefetch use it.
 
-- A file of `len` 0 never issues a request.
+- A file of `len` 0 must have the empty Git blob SHA and never issues a request.
+  A conflicting size for the same SHA in a cache hit or prefetch selection is
+  invalid metadata and fails the operation with `EIO`.
 - **Small file** (`len <= largeFileBytes`): the first read loads the whole blob
   into the shared cache, keyed by SHA. Concurrent loads of one SHA share one
   request across mounts using the same cache. A failed load on another

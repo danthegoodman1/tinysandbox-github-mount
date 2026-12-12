@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tokio::task::JoinSet;
 
-use crate::cache::{BlobCache, Claim, DiskCache, Owner, Waiter};
+use crate::cache::{BlobCache, Claim, DiskCache, Owner, Waiter, size_error};
 use crate::client::{Client, GraphqlBlob, TreeEntry};
 use crate::config::{Builder, Config};
 use crate::error::{ErrorKind, GithubError, GithubResult};
@@ -278,7 +278,15 @@ impl GithubRepo {
     /// Load a single body. Demand reads can claim the following files for
     /// readahead. Prefetch singles have already had their GraphQL chance.
     pub(crate) async fn load(&self, mounted: &Arc<Mounted>, index: usize) -> GithubResult<Arc<[u8]>> {
-        self.load_one(mounted, index, true).await
+        let data = self.load_one(mounted, index, true).await?;
+        let file = &mounted.tree.files()[index];
+        // A hit or a shared load may come from a different tree.
+        if data.len() as u64 != file.len {
+            let error = size_error(file.oid);
+            self.inner.config.report(&error);
+            return Err(error);
+        }
+        Ok(data)
     }
 
     async fn load_one(&self, mounted: &Arc<Mounted>, index: usize, demand: bool) -> GithubResult<Arc<[u8]>> {
@@ -400,7 +408,15 @@ impl GithubRepo {
         let mut total = 0;
         for index in range {
             let file = &files[index];
-            if file.len == 0 || file.len > max || targets.contains_key(&file.oid) {
+            if file.len == 0 || file.len > max {
+                continue;
+            }
+            if let Some(&(len, _)) = targets.get(&file.oid) {
+                if len != file.len {
+                    let error = size_error(file.oid);
+                    config.report(&error);
+                    return Err(error);
+                }
                 continue;
             }
             let cached = self.cache().contains(&file.oid);
@@ -454,16 +470,7 @@ impl GithubRepo {
             failed += u64::from(result.is_err());
         }
 
-        let mut report = PrefetchReport { failed, ..Default::default() };
-        for (oid, (len, was_cached)) in targets {
-            if !self.cache().contains(&oid) {
-                report.remaining += 1;
-            } else if !was_cached {
-                report.files += 1;
-                report.bytes += len;
-            }
-        }
-        Ok(report)
+        self.cache().prefetch_report(&targets, failed).inspect_err(|error| config.report(error))
     }
 
     async fn prefetch_batch(&self, mounted: &Arc<Mounted>, batch: Vec<usize>)

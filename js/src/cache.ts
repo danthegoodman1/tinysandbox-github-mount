@@ -51,6 +51,10 @@ class CacheState {
 
   readonly #pending = new Map<string, PendingLoad>();
 
+  lengthOf(sha: string): number | undefined {
+    return this.#entries.get(sha)?.length;
+  }
+
   loading(sha: string): boolean {
     return this.#pending.has(sha);
   }
