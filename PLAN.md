@@ -61,9 +61,9 @@ A strict consumer of the packed JS library failed with `TS2322` at `vfs: mount.s
 | --- | --- | --- | --- |
 | Complete | Scope | 2A Refresh host baseline | [Cargo.lock](Cargo.lock) and [npm lock](js/package-lock.json) resolve Rust and Node 0.9.1 and js-runtime 0.4.1. Existing manifest ranges suffice. |
 | Complete | Test | 2B Verify updated hosts | Rust tests and Clippy passed in both feature modes. Node 20 and 24 each passed 70 offline tests. Both languages replayed 49 scenarios and passed the separate anonymous live smoke tests. |
-| Incomplete | Work | 2C Align the Node result type | Missing: change to `SandboxVfs.readAt` and its implementation in `js/src/mount.ts`. |
-| Incomplete | Test | 2T Compile consumer examples | Missing: strict Node and DOM fixtures using emitted declarations in `js/test/` and a `js/package.json` test step. |
-| Incomplete | Gate | 2G Ship compatible declarations | Missing: both consumer checks and `js/test/hosts.test.mjs` passing on the same build. |
+| Complete | Work | 2C Align the Node result type | `SandboxBytes` in `js/src/mount.ts` resolves the consumer’s Buffer type with a Uint8Array fallback. |
+| Complete | Test | 2T Compile consumer examples | `js/test/node/consumer.ts` and `js/test/dom/consumer.ts` compile the emitted package via `npm run typecheck`. |
+| Complete | Gate | 2G Ship compatible declarations | `npm test` passed both consumer projects and `js/test/hosts.test.mjs` on Node 20 and 24. |
 
 ## Phase 3 · Coordinate reads, readahead and prefetch by SHA
 

@@ -72,6 +72,9 @@ export interface SandboxVfsRequest {
   data?: Uint8Array;
 }
 
+// Resolve against the consumer's ambient types without importing Node in portable builds.
+type SandboxBytes = typeof globalThis extends { Buffer: { prototype: infer B extends Uint8Array } } ? B : Uint8Array;
+
 /** `@tinysandbox/tinysandbox`'s `JsVfs` interface for `{ type: 'custom' }` mounts. */
 export interface SandboxVfs {
   stat(request: SandboxVfsRequest): FileStat;
@@ -81,7 +84,7 @@ export interface SandboxVfs {
   unlink(request: SandboxVfsRequest): never;
   rmdir(request: SandboxVfsRequest): never;
   open(request: SandboxVfsRequest): number;
-  readAt(request: SandboxVfsRequest): Uint8Array | Promise<Uint8Array>;
+  readAt(request: SandboxVfsRequest): SandboxBytes | Promise<SandboxBytes>;
   writeAt(request: SandboxVfsRequest): never;
   truncate(request: SandboxVfsRequest): never;
   close(request: SandboxVfsRequest): void;
@@ -397,7 +400,7 @@ export class GithubMount {
 
   /** The `JsVfs` object for an `@tinysandbox/tinysandbox` `{ type: 'custom' }` mount. */
   sandboxVfs(): SandboxVfs {
-    const toBuffer = (buffer: Uint8Array, count: number): Uint8Array => {
+    const toBuffer = (buffer: Uint8Array, count: number): SandboxBytes => {
       const NodeBuffer = (globalThis as { Buffer?: { from(data: ArrayBufferLike, offset: number, length: number): Uint8Array } }).Buffer;
       return NodeBuffer ? NodeBuffer.from(buffer.buffer, buffer.byteOffset, count) : buffer.subarray(0, count);
     };
